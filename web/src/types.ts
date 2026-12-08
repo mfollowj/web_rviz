@@ -1,0 +1,216 @@
+export type ToolMode = 'interact' | 'nav_goal' | 'pose_estimate';
+
+export type ColorTransformer = 'Intensity' | 'AxisColorZ' | 'FlatColor';
+
+export interface Pose3D {
+  x: number;
+  y: number;
+  z: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+}
+
+export interface TFItem {
+  parent: string;
+  child: string;
+  x: number;
+  y: number;
+  z: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+}
+
+export interface PointCloudPacket {
+  topic: string;
+  frame_id: string;
+  stamp: number;
+  count: number;
+  stride: number;
+  data: Float32Array; // [x, y, z, intensity, ...]
+}
+
+export interface MapPacket {
+  topic: string;
+  frame_id: string;
+  width: number;
+  height: number;
+  resolution: number;
+  origin: Pose3D;
+  data: Int8Array;
+}
+
+export interface OdomPacket {
+  topic: string;
+  frame_id: string;
+  child_frame_id: string;
+  stamp: number;
+  pose: Pose3D;
+  twist: {
+    vx: number;
+    vy: number;
+    vz: number;
+    wx: number;
+    wy: number;
+    wz: number;
+  };
+}
+
+export interface PathPacket {
+  topic: string;
+  frame_id: string;
+  points: [number, number, number][];
+}
+
+export interface PosePacket {
+  topic: string;
+  frame_id: string;
+  pose: Pose3D;
+}
+
+export interface DisplayConfig {
+  fixedFrame: string;
+  backgroundColor: string;
+  grid: {
+    enabled: boolean;
+    cellCount: number;
+    cellSize: number;
+    color: string;
+  };
+  tf: {
+    enabled: boolean;
+    axisScale: number;
+  };
+  map: {
+    enabled: boolean;
+    topic: string;
+    alpha: number;
+  };
+  priorCloud: {
+    enabled: boolean;
+    topic: string;
+    size: number;
+    colorMode: ColorTransformer;
+    flatColor: string;
+    minVal: number;
+    maxVal: number;
+  };
+  liveCloud: {
+    enabled: boolean;
+    topic: string;
+    size: number;
+    decaySec: number;
+    maxPoints: number;
+    colorMode: ColorTransformer;
+    flatColor: string;
+    minVal: number;
+    maxVal: number;
+  };
+  odom: {
+    enabled: boolean;
+    topic: string;
+    color: string;
+    arrowLength: number;
+  };
+  path: {
+    enabled: boolean;
+    topic: string;
+    color: string;
+  };
+  globalPlan: {
+    enabled: boolean;
+    topic: string;
+    color: string;
+  };
+  localPlan: {
+    enabled: boolean;
+    topic: string;
+    color: string;
+  };
+  targetPose: {
+    enabled: boolean;
+    topic: string;
+    color: string;
+  };
+}
+
+export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
+  fixedFrame: 'odom',
+  backgroundColor: '#303030',
+  grid: {
+    enabled: true,
+    cellCount: 30,
+    cellSize: 1.0,
+    color: '#6e6e6e',
+  },
+  tf: {
+    enabled: true,
+    axisScale: 0.6,
+  },
+  map: {
+    enabled: true,
+    topic: '/map',
+    alpha: 0.85,
+  },
+  priorCloud: {
+    enabled: true,
+    topic: '/Laser_map',
+    size: 0.04,
+    colorMode: 'AxisColorZ',
+    flatColor: '#90a4ae',
+    minVal: -0.5,
+    maxVal: 2.5,
+  },
+  liveCloud: {
+    enabled: true,
+    topic: '/cloud_registered',
+    size: 0.055,
+    decaySec: 6.0,
+    maxPoints: 120000,
+    colorMode: 'Intensity',
+    flatColor: '#ff7043',
+    minVal: 0,
+    maxVal: 120,
+  },
+  odom: {
+    enabled: true,
+    topic: '/aft_mapped_to_init',
+    color: '#ff1900',
+    arrowLength: 0.8,
+  },
+  path: {
+    enabled: true,
+    topic: '/path',
+    color: '#19ff00',
+  },
+  globalPlan: {
+    enabled: true,
+    topic: '/plan',
+    color: '#00e5ff',
+  },
+  localPlan: {
+    enabled: true,
+    topic: '/local_plan',
+    color: '#ffea00',
+  },
+  targetPose: {
+    enabled: true,
+    topic: '/mcu_bridge/target_pose',
+    color: '#ff00ff',
+  },
+};
+
+export interface BridgeStats {
+  connected: boolean;
+  mockMode: boolean;
+  rosDomainId: number | null;
+  liveCloudCount: number;
+  priorCloudCount: number;
+  fps: number;
+  odomPose: { x: number; y: number; z: number; yawDeg: number } | null;
+  lastAck: string;
+  cursorPos: { x: number; y: number } | null;
+}

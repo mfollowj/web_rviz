@@ -1,0 +1,409 @@
+/* RViz2 Dark Fusion Theme */
+:root {
+  --bg-window: #2b2b2b;
+  --bg-panel: #323232;
+  --bg-input: #232323;
+  --bg-hover: #3f3f3f;
+  --border: #4a4a4a;
+  --text-main: #e2e2e2;
+  --text-dim: #9e9e9e;
+  --accent: #2a82da;
+  --accent-goal: #d81b60;
+  --accent-green: #2e7d32;
+  --danger: #c62828;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-window);
+  color: var(--text-main);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
+  font-size: 12px;
+  user-select: none;
+}
+
+.rviz-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+/* Top Toolbar */
+.rviz-toolbar {
+  height: 36px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rviz-tool-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rviz-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+.rviz-spacer {
+  flex: 1;
+}
+
+.rviz-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  background: #3c3c3c;
+  color: var(--text-main);
+  border: 1px solid #555;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.rviz-btn:hover {
+  background: #4a4a4a;
+}
+
+.rviz-btn.active {
+  background: var(--accent);
+  border-color: #4aa3ff;
+  color: #fff;
+}
+
+.rviz-btn.active-goal {
+  background: var(--accent-goal);
+  border-color: #ff6090;
+  color: #fff;
+}
+
+.rviz-btn.active-green {
+  background: var(--accent-green);
+  border-color: #66bb6a;
+  color: #fff;
+}
+
+.rviz-btn.primary {
+  background: #1e6cb8;
+  border-color: #3a8ee6;
+  color: #fff;
+}
+
+.rviz-btn.danger {
+  background: #5c2323;
+  border-color: #8f3535;
+  color: #ffcdd2;
+}
+
+.rviz-btn.danger:hover {
+  background: var(--danger);
+  color: #fff;
+}
+
+.rviz-conn-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rviz-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.rviz-dot.online {
+  background: #4caf50;
+  box-shadow: 0 0 6px #4caf50;
+}
+
+.rviz-dot.mock {
+  background: #ffb300;
+}
+
+.rviz-dot.offline {
+  background: #e53935;
+}
+
+.rviz-robot-select {
+  height: 25px;
+  max-width: 175px;
+  background: var(--bg-input);
+  color: #90caf9;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+
+.rviz-url-input {
+  width: 175px;
+  height: 25px;
+  background: var(--bg-input);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 7px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+}
+
+/* Main Body */
+.rviz-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Left Displays Tree Panel */
+.rviz-sidebar {
+  width: 285px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.rviz-panel-title {
+  padding: 6px 10px;
+  background: #282828;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+  color: #d0d0d0;
+  letter-spacing: 0.3px;
+}
+
+.rviz-tree {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+
+.tree-section {
+  border-bottom: 1px solid #3c3c3c;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  min-height: 26px;
+}
+
+.tree-row.header {
+  cursor: pointer;
+}
+
+.tree-row:hover {
+  background: var(--bg-hover);
+}
+
+.expand-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  padding: 0;
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.tree-label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-label.bold {
+  font-weight: 600;
+}
+
+.topic-tag {
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: var(--text-dim);
+  max-width: 115px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+}
+
+.tree-children {
+  background: #292929;
+  padding: 4px 8px 6px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.prop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #cccccc;
+}
+
+.prop-row input[type="number"],
+.prop-row select {
+  width: 112px;
+  height: 22px;
+  background: var(--bg-input);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+
+.prop-row input[type="range"] {
+  width: 112px;
+}
+
+.prop-row input[type="color"] {
+  width: 44px;
+  height: 20px;
+  border: 1px solid var(--border);
+  background: transparent;
+  padding: 0;
+}
+
+.prop-val {
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.rviz-telemetry {
+  border-top: 1px solid var(--border);
+  background: #262626;
+  padding: 8px 10px;
+}
+
+.tele-title {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-bottom: 5px;
+}
+
+.tele-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  color: #90caf9;
+}
+
+.tele-empty {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+/* Center Viewport */
+.rviz-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  background: #303030;
+}
+
+.rviz-viewport {
+  width: 100%;
+  height: 100%;
+}
+
+.cursor-grab {
+  cursor: grab;
+}
+
+.cursor-grab:active {
+  cursor: grabbing;
+}
+
+.cursor-crosshair {
+  cursor: crosshair;
+}
+
+.rviz-mode-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #fff;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.rviz-mode-banner.nav_goal {
+  background: rgba(216, 27, 96, 0.9);
+}
+
+.rviz-mode-banner.pose_estimate {
+  background: rgba(46, 125, 50, 0.9);
+}
+
+/* Bottom Status Bar */
+.rviz-statusbar {
+  height: 24px;
+  background: #252525;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.status-msg {
+  color: #cfd8dc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 55%;
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-family: Consolas, monospace;
+}
