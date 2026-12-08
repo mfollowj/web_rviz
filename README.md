@@ -13,23 +13,23 @@
 ### 1. 本机启动网页前端（Windows）
 
 ```powershell
-cd d:\CODE\rivz_debug\web
+cd ..\rivz_debug\web(你clone的本项目地址)
 npm install
 npm run dev
 ```
 
 浏览器打开 `http://localhost:5173`。默认进入 **Mock 离线演示模式**，可直接体验点云渲染与点击 `2D Nav Goal` 拖拽发目标点。
 
-### 2. 黑雷神 / 车机启动桥接服务
+### 2. 车机启动桥接服务
 
-将 `bridge/` 拷到黑雷神或车机（例如 `scp -r bridge rc:~/rviz_web_bridge`），然后运行：
+将 `bridge/` 拷到车机（例如 `scp -r bridge rc:~/rviz_web_bridge`），然后运行：
 
 ```bash
 chmod +x ~/rviz_web_bridge/start_bridge.sh
 ~/rviz_web_bridge/start_bridge.sh
 ```
 
-在网页右上角填入 `ws://<黑雷神或车机局域网IP>:8765`（如 `ws://192.168.10.19:8765`），点击 **连接实车** 即可。
+在网页右上角填入 `ws://<车机局域网IP>:8765`（如 `ws://192.168.10.19:8765`），点击 **连接实车** 即可。
 
 ## 快捷键与操作说明
 
