@@ -5,6 +5,7 @@ import {
   PointCloudPacket,
   PosePacket,
   TFItem,
+  VisionBlocksPacket,
 } from './types';
 
 export interface StreamCallbacks {
@@ -14,6 +15,8 @@ export interface StreamCallbacks {
   onPath: (pkt: PathPacket) => void;
   onPose: (pkt: PosePacket) => void;
   onTF: (items: TFItem[]) => void;
+  onVisionBlocks: (pkt: VisionBlocksPacket) => void;
+  onMcuStatus: (text: string) => void;
   onAck: (detail: string) => void;
 }
 
@@ -289,5 +292,31 @@ export class MockLivoSimulator {
       stride: 4,
       data: new Float32Array(scanPts),
     });
+
+    if (this.tickCount % 10 === 1) {
+      this.cb.onVisionBlocks({
+        topic: '/vision/blocks_4d',
+        frame_id: 'map',
+        blocks: [
+          {
+            class_id: 0,
+            class_name: 'earth_blue',
+            edge_m: 0.35,
+            overall_pose_state: 'CLEAR_4D',
+            pose_4d: { x_m: 2.4, y_m: -0.9, z_m: 0.175, yaw_rad: 0.35, yaw_deg: 20.1 },
+          },
+          {
+            class_id: 3,
+            class_name: 'sky_red_up',
+            edge_m: 0.35,
+            overall_pose_state: 'SINGLE_PLANE_4D',
+            pose_4d: { x_m: 2.4, y_m: -0.9, z_m: 0.525, yaw_rad: 0.35, yaw_deg: 20.1 },
+          },
+        ],
+      });
+      this.cb.onMcuStatus(
+        `[Mock 16B] cur=(${this.x.toFixed(2)}, ${this.y.toFixed(2)}, ${((this.yaw * 180) / Math.PI).toFixed(0)}°) tgt=${this.goal ? `(${this.goal.x.toFixed(2)},${this.goal.y.toFixed(2)})` : 'NONE'} | port_open=True`
+      );
+    }
   }
 }

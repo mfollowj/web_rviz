@@ -34,9 +34,14 @@ from rclpy.qos import (
 )
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
-from sensor_msgs.msg import PointCloud2, PointField
-from std_msgs.msg import Empty
+from sensor_msgs.msg import Image, PointCloud2, PointField
+from std_msgs.msg import Empty, String
 from tf2_msgs.msg import TFMessage
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
 
 
 POINTFIELD_TO_NP = {
@@ -276,6 +281,7 @@ class Ros2WsBridgeNode(Node):
         self._cache_prior_cloud: Optional[bytes] = None
         self._cache_map: Optional[bytes] = None
         self._cache_tf_static: Dict[Tuple[str, str], dict] = {}
+        self._cache_mcu_status: Optional[str] = None
         self._cache_lock = threading.Lock()
 
         # QoS profiles
@@ -331,6 +337,15 @@ class Ros2WsBridgeNode(Node):
         )
         self.create_subscription(
             PoseStamped, "/mcu_bridge/target_pose", self._on_target_pose, qos_sensor
+        )
+        self.create_subscription(
+            String, "/mcu_bridge/status", self._on_mcu_status, qos_sensor
+        )
+        self.create_subscription(
+            String, "/vision/blocks_4d", self._on_vision_blocks, qos_sensor
+        )
+        self.create_subscription(
+            Image, "/vision/debug_image", self._on_debug_image, qos_best_effort
         )
         self.create_subscription(TFMessage, "/tf", self._on_tf, qos_best_effort)
         self.create_subscription(TFMessage, "/tf", self._on_tf, qos_sensor)
@@ -528,6 +543,74 @@ class Ros2WsBridgeNode(Node):
         }
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
+    def _on_mcu_status(self, msg: String) -> None:
+        text = str(msg.data)
+        with self._cache_lock:
+            self._cache_mcu_status = text
+        if not self._ws_clients or not self._allow_rate("/mcu_bridge/status", 4.0):
+            return
+        data = {
+            "type": "mcu_status",
+            "robot_id": self.robot_id,
+            "topic": "/mcu_bridge/status",
+            "text": text,
+        }
+        self._broadcast(json.dumps(data, separators=(",", ":")))
+
+    def _on_vision_blocks(self, msg: String) -> None:
+        if not self._ws_clients or not self._allow_rate("/vision/blocks_4d", 10.0):
+            return
+        try:
+            payload = json.loads(msg.data)
+        except Exception:
+            return
+        data = {
+            "type": "vision_blocks",
+            "robot_id": self.robot_id,
+            "topic": "/vision/blocks_4d",
+            "frame_id": str(payload.get("frame_id") or "map"),
+            "blocks": payload.get("blocks_4d_pose") or [],
+        }
+        self._broadcast(json.dumps(data, separators=(",", ":")))
+
+    def _on_debug_image(self, msg: Image) -> None:
+        if cv2 is None or not self._ws_clients:
+            return
+        if not self._allow_rate("/vision/debug_image", 4.0):
+            return
+        h, w = int(msg.height), int(msg.width)
+        if h <= 0 or w <= 0 or not msg.data:
+            return
+        enc = (msg.encoding or "bgr8").lower()
+        try:
+            arr = np.frombuffer(msg.data, dtype=np.uint8)
+            if enc in ("bgr8", "rgb8"):
+                img = arr.reshape((h, msg.step))[:, : w * 3].reshape((h, w, 3))
+                if enc == "rgb8":
+                    img = img[:, :, ::-1]
+            elif enc == "mono8":
+                img = arr.reshape((h, msg.step))[:, :w]
+            else:
+                return
+            # Resize if wider than 640px to keep Wi-Fi bandwidth low
+            if w > 640:
+                scale = 640.0 / w
+                img = cv2.resize(img, (640, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            if not ok:
+                return
+            meta = {
+                "type": "image",
+                "robot_id": self.robot_id,
+                "topic": "/vision/debug_image",
+                "format": "jpeg",
+                "width": int(img.shape[1]),
+                "height": int(img.shape[0]),
+            }
+            self._broadcast(pack_binary_frame(meta, buf.tobytes()))
+        except Exception:
+            return
+
     def _extract_tf_list(self, msg: TFMessage):
         items = []
         for t in msg.transforms:
@@ -689,11 +772,12 @@ class Ros2WsBridgeNode(Node):
             }
             await websocket.send(json.dumps(hello))
 
-            # Replay latched static TF, map, prior cloud
+            # Replay latched static TF, map, prior cloud, mcu_status
             with self._cache_lock:
                 static_tfs = list(self._cache_tf_static.values())
                 cached_map = self._cache_map
                 cached_prior = self._cache_prior_cloud
+                cached_mcu = self._cache_mcu_status
 
             if static_tfs:
                 await websocket.send(
@@ -703,6 +787,15 @@ class Ros2WsBridgeNode(Node):
                 await websocket.send(cached_map)
             if cached_prior:
                 await websocket.send(cached_prior)
+            if cached_mcu:
+                await websocket.send(
+                    json.dumps({
+                        "type": "mcu_status",
+                        "robot_id": self.robot_id,
+                        "topic": "/mcu_bridge/status",
+                        "text": cached_mcu,
+                    })
+                )
 
             while True:
                 raw = await websocket.recv()

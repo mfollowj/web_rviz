@@ -35,9 +35,9 @@ export interface RobotProfile {
 }
 
 const DEFAULT_ROBOTS: RobotProfile[] = [
-  { id: 'tr', label: 'TR (192.168.10.10 隧道)', wsUrl: 'ws://127.0.0.1:18766' },
-  { id: 'tr_lan', label: 'TR (192.168.10.10 局域网直连)', wsUrl: 'ws://192.168.10.10:8765' },
-  { id: 'robot2', label: 'Robot-2 (192.168.10.11)', wsUrl: 'ws://192.168.10.11:8765' },
+  { id: 'tr', label: 'TR (192.168.10.10 · D42)', wsUrl: 'ws://192.168.10.10:8765' },
+  { id: 'br', label: 'BR (192.168.10.24 · D43)', wsUrl: 'ws://192.168.10.24:8765' },
+  { id: 'tr_tunnel', label: 'TR (SSH 隧道 18766)', wsUrl: 'ws://127.0.0.1:18766' },
 ];
 
 export function App() {
@@ -55,6 +55,8 @@ export function App() {
   const [frames, setFrames] = useState<string[]>(['odom', 'map', 'base_link']);
   const [bridgeHz, setBridgeHz] = useState(10);
   const [bridgeStep, setBridgeStep] = useState(1);
+  const [debugImgUrl, setDebugImgUrl] = useState<string | null>(null);
+  const debugImgUrlRef = useRef<string | null>(null);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({
     global: true,
@@ -77,6 +79,8 @@ export function App() {
     priorCloudCount: 0,
     fps: 0,
     odomPose: null,
+    mcuStatus: '',
+    visionBlocks: [],
     lastAck: '离线 Mock 演示模式已启动 — 点击顶部 2D Nav Goal 可在地图上拖拽发目标点',
     cursorPos: null,
   });
@@ -105,6 +109,11 @@ export function App() {
     onPath: (pkt) => viewportRef.current?.pushPath(pkt),
     onPose: (pkt) => viewportRef.current?.pushPose(pkt),
     onTF: (items) => viewportRef.current?.pushTF(items),
+    onVisionBlocks: (pkt) => {
+      viewportRef.current?.pushVisionBlocks(pkt);
+      setStats((s) => ({ ...s, visionBlocks: pkt.blocks }));
+    },
+    onMcuStatus: (text) => setStats((s) => ({ ...s, mcuStatus: text })),
     onAck: (detail) => setStats((s) => ({ ...s, lastAck: detail })),
   };
 
@@ -127,6 +136,8 @@ export function App() {
       onPath: (p) => cbRef.current.onPath(p),
       onPose: (p) => cbRef.current.onPose(p),
       onTF: (t) => cbRef.current.onTF(t),
+      onVisionBlocks: (v) => cbRef.current.onVisionBlocks(v),
+      onMcuStatus: (m) => cbRef.current.onMcuStatus(m),
       onAck: (d) => cbRef.current.onAck(d),
     });
     sim.start();
@@ -163,10 +174,17 @@ export function App() {
         connected: false,
         mockMode: false,
         odomPose: null,
+        mcuStatus: '',
+        visionBlocks: [],
         liveCloudCount: 0,
         priorCloudCount: 0,
         lastAck: `正在连接 ${targetUrl} ...`,
       }));
+      if (debugImgUrlRef.current) {
+        URL.revokeObjectURL(debugImgUrlRef.current);
+        debugImgUrlRef.current = null;
+        setDebugImgUrl(null);
+      }
 
       ws.onopen = () => {
         setStats((s) => ({
@@ -226,6 +244,12 @@ export function App() {
               origin: meta.origin,
               data,
             });
+          } else if (meta.type === 'image') {
+            const blob = new Blob([buf.slice(payloadOffset)], { type: 'image/jpeg' });
+            const url = URL.createObjectURL(blob);
+            if (debugImgUrlRef.current) URL.revokeObjectURL(debugImgUrlRef.current);
+            debugImgUrlRef.current = url;
+            setDebugImgUrl(url);
           }
           return;
         }
@@ -252,6 +276,12 @@ export function App() {
               break;
             case 'pose':
               cbRef.current.onPose(msg);
+              break;
+            case 'vision_blocks':
+              cbRef.current.onVisionBlocks(msg);
+              break;
+            case 'mcu_status':
+              cbRef.current.onMcuStatus(String(msg.text ?? ''));
               break;
             case 'ack':
               cbRef.current.onAck(msg.detail ?? JSON.stringify(msg));
@@ -853,9 +883,66 @@ export function App() {
                 />
               </div>
             </div>
+
+            {/* RobotFootprint 0.6m */}
+            <div className="tree-section">
+              <div className="tree-row">
+                <span className="swatch" style={{ background: config.footprint.color }} />
+                <span className="tree-label">RobotFootprint (0.6m)</span>
+                <span className="topic-tag">base_link</span>
+                <input
+                  type="checkbox"
+                  checked={config.footprint.enabled}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      footprint: { ...config.footprint, enabled: e.target.checked },
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            {/* VisionBlocks (/vision/blocks_4d) */}
+            <div className="tree-section">
+              <div className="tree-row">
+                <span className="swatch" style={{ background: '#26d1ff' }} />
+                <span className="tree-label">VisionBlocks ({stats.visionBlocks.length})</span>
+                <span className="topic-tag">/vision/blocks_4d</span>
+                <input
+                  type="checkbox"
+                  checked={config.visionBlocks.enabled}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      visionBlocks: { ...config.visionBlocks, enabled: e.target.checked },
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            {/* VisionImage (/vision/debug_image) */}
+            <div className="tree-section">
+              <div className="tree-row">
+                <span className="swatch" style={{ background: '#ff8526' }} />
+                <span className="tree-label">VisionDebugImage</span>
+                <span className="topic-tag">/vision/debug_image</span>
+                <input
+                  type="checkbox"
+                  checked={config.visionImage.enabled}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      visionImage: { ...config.visionImage, enabled: e.target.checked },
+                    })
+                  }
+                />
+              </div>
+            </div>
           </div>
 
-          {/* Compact Odometry Telemetry Footer inside Displays panel */}
+          {/* Compact Telemetry Footer inside Displays panel */}
           <div className="rviz-telemetry">
             <div className="tele-title">Robot Pose ({config.fixedFrame})</div>
             {stats.odomPose ? (
@@ -867,6 +954,28 @@ export function App() {
               </div>
             ) : (
               <div className="tele-empty">等待 /aft_mapped_to_init ...</div>
+            )}
+            {stats.mcuStatus && (
+              <div className="tele-mcu" title={stats.mcuStatus}>
+                <div className="tele-title" style={{ marginTop: 6 }}>MCU Bridge (16B)</div>
+                <div className="tele-mcu-text">{stats.mcuStatus}</div>
+              </div>
+            )}
+            {stats.visionBlocks.length > 0 && (
+              <div className="tele-blocks">
+                <div className="tele-title" style={{ marginTop: 6 }}>
+                  Vision 4D Blocks ({stats.visionBlocks.length})
+                </div>
+                {stats.visionBlocks.slice(0, 4).map((b, i) => (
+                  <div key={i} className="tele-block-row">
+                    <span>{b.class_name ?? `cls${b.class_id ?? 0}`}</span>
+                    <span>
+                      ({b.pose_4d?.x_m?.toFixed(2) ?? '-'}, {b.pose_4d?.y_m?.toFixed(2) ?? '-'},{' '}
+                      {b.pose_4d?.z_m?.toFixed(2) ?? '-'})
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </aside>
@@ -888,6 +997,12 @@ export function App() {
               {toolMode === 'nav_goal'
                 ? `[${connectedRobotId || activeRobot.label}] 2D Nav Goal (${config.fixedFrame})：按住左键拖拽确定位置与朝向，松手发送到 /goal_pose (Esc 取消)`
                 : `[${connectedRobotId || activeRobot.label}] 2D Pose Estimate (${config.fixedFrame})：按住左键拖拽设置初始位姿到 /initialpose (Esc 取消)`}
+            </div>
+          )}
+          {config.visionImage.enabled && debugImgUrl && (
+            <div className="rviz-pip-image">
+              <div className="rviz-pip-header">/vision/debug_image</div>
+              <img src={debugImgUrl} alt="vision debug" />
             </div>
           )}
         </main>

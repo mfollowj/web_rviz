@@ -71,6 +71,26 @@ export interface PosePacket {
   pose: Pose3D;
 }
 
+export interface VisionBlock4D {
+  class_id?: number;
+  class_name?: string;
+  edge_m?: number;
+  overall_pose_state?: string;
+  pose_4d?: {
+    x_m?: number | null;
+    y_m?: number | null;
+    z_m?: number | null;
+    yaw_rad?: number | null;
+    yaw_deg?: number | null;
+  };
+}
+
+export interface VisionBlocksPacket {
+  topic: string;
+  frame_id: string;
+  blocks: VisionBlock4D[];
+}
+
 export interface DisplayConfig {
   fixedFrame: string;
   backgroundColor: string;
@@ -134,6 +154,19 @@ export interface DisplayConfig {
     enabled: boolean;
     topic: string;
     color: string;
+  };
+  footprint: {
+    enabled: boolean;
+    size: number;
+    color: string;
+  };
+  visionBlocks: {
+    enabled: boolean;
+    topic: string;
+  };
+  visionImage: {
+    enabled: boolean;
+    topic: string;
   };
 }
 
@@ -201,6 +234,19 @@ export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
     topic: '/mcu_bridge/target_pose',
     color: '#ff00ff',
   },
+  footprint: {
+    enabled: true,
+    size: 0.6,
+    color: '#00e676',
+  },
+  visionBlocks: {
+    enabled: true,
+    topic: '/vision/blocks_4d',
+  },
+  visionImage: {
+    enabled: true,
+    topic: '/vision/debug_image',
+  },
 };
 
 export interface BridgeStats {
@@ -211,6 +257,8 @@ export interface BridgeStats {
   priorCloudCount: number;
   fps: number;
   odomPose: { x: number; y: number; z: number; yawDeg: number } | null;
+  mcuStatus: string;
+  visionBlocks: VisionBlock4D[];
   lastAck: string;
   cursorPos: { x: number; y: number } | null;
 }

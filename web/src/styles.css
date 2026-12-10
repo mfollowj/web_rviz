@@ -333,6 +333,50 @@ body,
   font-size: 11px;
 }
 
+.tele-mcu-text {
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: #a5d6a7;
+  word-break: break-all;
+  line-height: 1.35;
+}
+
+.tele-block-row {
+  display: flex;
+  justify-content: space-between;
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: #80deea;
+  margin-top: 2px;
+}
+
+.rviz-pip-image {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 300px;
+  background: rgba(30, 30, 30, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+}
+
+.rviz-pip-header {
+  padding: 3px 8px;
+  font-family: Consolas, monospace;
+  font-size: 10px;
+  color: #cfd8dc;
+  background: #242424;
+  border-bottom: 1px solid var(--border);
+}
+
+.rviz-pip-image img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 /* Center Viewport */
 .rviz-canvas-wrap {
   position: relative;

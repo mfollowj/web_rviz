@@ -10,9 +10,18 @@ import {
   PosePacket,
   TFItem,
   ToolMode,
+  VisionBlocksPacket,
 } from './types';
 import { TFTree } from './tfTree';
 import { hexToRgb01, occupancyToRgba, rvizRainbow } from './colormaps';
+
+const VISION_CLASS_RGB: Record<number, number> = {
+  0: 0x2673ff, // earth_blue
+  1: 0xf23833, // earth_red
+  2: 0x26d1ff, // sky_blue_up
+  3: 0xff8526, // sky_red_up
+  4: 0xd947f2, // sky_sideways
+};
 
 export interface RvizViewportHandle {
   pushPointCloud: (pkt: PointCloudPacket) => void;
@@ -21,6 +30,7 @@ export interface RvizViewportHandle {
   pushPath: (pkt: PathPacket) => void;
   pushPose: (pkt: PosePacket) => void;
   pushTF: (items: TFItem[]) => void;
+  pushVisionBlocks: (pkt: VisionBlocksPacket) => void;
   clearLiveCloud: () => void;
   clearAll: () => void;
   resetView: () => void;
@@ -146,12 +156,15 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
     const mapMeshRef = useRef<THREE.Mesh | null>(null);
 
     const odomArrowRef = useRef<THREE.Group | null>(null);
+    const footprintRef = useRef<THREE.Group | null>(null);
+    const visionGroupRef = useRef<THREE.Group | null>(null);
     const targetArrowRef = useRef<THREE.Group | null>(null);
     const dragArrowRef = useRef<THREE.Group | null>(null);
     const pathLinesRef = useRef<Map<string, THREE.Line>>(new Map());
 
     const lastOdomRef = useRef<OdomPacket | null>(null);
     const lastTargetRef = useRef<PosePacket | null>(null);
+    const lastVisionRef = useRef<VisionBlocksPacket | null>(null);
     const lastPathsRef = useRef<Map<string, PathPacket>>(new Map());
 
     const rebuildLiveCloudBuffer = () => {
@@ -387,29 +400,105 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       line.visible = enabled && pkt.points.length > 1;
     };
 
+    const updateVisionBlocks = () => {
+      const group = visionGroupRef.current;
+      const pkt = lastVisionRef.current;
+      if (!group) return;
+      while (group.children.length > 0) {
+        const ch = group.children.pop()!;
+        group.remove(ch);
+      }
+      const cfg = configRef.current;
+      if (!pkt || !cfg.visionBlocks.enabled) {
+        group.visible = false;
+        return;
+      }
+      const tfMat = tfTreeRef.current.lookup(cfg.fixedFrame, pkt.frame_id);
+      for (const blk of pkt.blocks) {
+        const p4 = blk.pose_4d;
+        if (!p4 || p4.x_m == null || p4.y_m == null || p4.z_m == null) continue;
+        const edge = Number(blk.edge_m ?? 0.35);
+        const cid = Number(blk.class_id ?? 0);
+        const state = String(blk.overall_pose_state ?? 'UNCLEAR_4D');
+        const yaw = Number(p4.yaw_rad ?? 0);
+        const color = VISION_CLASS_RGB[cid] ?? 0xcccccc;
+        const alpha = state === 'CLEAR_4D' ? 0.78 : state === 'SINGLE_PLANE_4D' ? 0.45 : 0.25;
+
+        const holder = new THREE.Group();
+        const geo = new THREE.BoxGeometry(edge, edge, edge);
+        const mat = new THREE.MeshStandardMaterial({
+          color,
+          transparent: true,
+          opacity: alpha,
+          roughness: 0.45,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        const edges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(geo),
+          new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.75 })
+        );
+        holder.add(mesh, edges);
+
+        // Yaw orientation indicator arrow on top of cube
+        const dirArrow = makePoseArrow('#ffffff', edge * 0.85);
+        dirArrow.position.set(0, 0, edge * 0.52);
+        holder.add(dirArrow);
+
+        const localMat = new THREE.Matrix4().compose(
+          new THREE.Vector3(p4.x_m, p4.y_m, p4.z_m),
+          new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw),
+          new THREE.Vector3(1, 1, 1)
+        );
+        const finalMat = tfMat ? tfMat.clone().multiply(localMat) : localMat;
+        holder.matrixAutoUpdate = false;
+        holder.matrix.copy(finalMat);
+        group.add(holder);
+      }
+      group.visible = true;
+    };
+
     const updateTfVisuals = () => {
       const group = tfGroupRef.current;
       if (!group) return;
       const cfg = configRef.current;
       group.visible = cfg.tf.enabled;
-      if (!cfg.tf.enabled) return;
+      if (cfg.tf.enabled) {
+        const frames = tfTreeRef.current.getFrames();
+        for (const frame of frames) {
+          const mat = tfTreeRef.current.lookup(cfg.fixedFrame, frame);
+          let axes = tfMeshesRef.current.get(frame);
+          if (!mat) {
+            if (axes) axes.visible = false;
+            continue;
+          }
+          if (!axes) {
+            axes = makeTfAxes(cfg.tf.axisScale);
+            axes.matrixAutoUpdate = false;
+            group.add(axes);
+            tfMeshesRef.current.set(frame, axes);
+          }
+          axes.matrix.copy(mat);
+          axes.visible = true;
+        }
+      }
 
-      const frames = tfTreeRef.current.getFrames();
-      for (const frame of frames) {
-        const mat = tfTreeRef.current.lookup(cfg.fixedFrame, frame);
-        let axes = tfMeshesRef.current.get(frame);
-        if (!mat) {
-          if (axes) axes.visible = false;
-          continue;
+      // Sync 0.6m x 0.6m RobotFootprint to base_link TF (or odom fallback)
+      const fp = footprintRef.current;
+      if (fp) {
+        if (!cfg.footprint.enabled) {
+          fp.visible = false;
+        } else {
+          const baseMat = tfTreeRef.current.lookup(cfg.fixedFrame, 'base_link');
+          if (baseMat) {
+            fp.matrixAutoUpdate = false;
+            fp.matrix.copy(baseMat);
+            fp.visible = true;
+          } else if (lastOdomRef.current) {
+            updatePoseObject(fp, lastOdomRef.current, true);
+          } else {
+            fp.visible = false;
+          }
         }
-        if (!axes) {
-          axes = makeTfAxes(cfg.tf.axisScale);
-          axes.matrixAutoUpdate = false;
-          group.add(axes);
-          tfMeshesRef.current.set(frame, axes);
-        }
-        axes.matrix.copy(mat);
-        axes.visible = true;
       }
     };
 
@@ -439,6 +528,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       pushOdom(pkt) {
         lastOdomRef.current = pkt;
         updatePoseObject(odomArrowRef.current, pkt, configRef.current.odom.enabled);
+        updateTfVisuals();
       },
       pushPath(pkt) {
         lastPathsRef.current.set(pkt.topic, pkt);
@@ -456,6 +546,10 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
           cbRef.current.onFramesDiscovered(frames);
         }
         updateTfVisuals();
+      },
+      pushVisionBlocks(pkt) {
+        lastVisionRef.current = pkt;
+        updateVisionBlocks();
       },
       clearLiveCloud() {
         liveChunksRef.current = [];
@@ -475,8 +569,11 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         }
         lastOdomRef.current = null;
         if (odomArrowRef.current) odomArrowRef.current.visible = false;
+        if (footprintRef.current) footprintRef.current.visible = false;
         lastTargetRef.current = null;
         if (targetArrowRef.current) targetArrowRef.current.visible = false;
+        lastVisionRef.current = null;
+        updateVisionBlocks();
         lastPathsRef.current.clear();
         for (const line of pathLinesRef.current.values()) {
           line.visible = false;
@@ -603,6 +700,34 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       odomArrow.visible = false;
       scene.add(odomArrow);
       odomArrowRef.current = odomArrow;
+
+      // 0.6m x 0.6m Robot Footprint outline attached to base_link
+      const fpGroup = new THREE.Group();
+      const fpSize = configRef.current.footprint.size;
+      const fpGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(fpSize, fpSize, 0.04));
+      const fpLine = new THREE.LineSegments(
+        fpGeo,
+        new THREE.LineBasicMaterial({ color: new THREE.Color(configRef.current.footprint.color) })
+      );
+      const fpFill = new THREE.Mesh(
+        new THREE.PlaneGeometry(fpSize, fpSize),
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(configRef.current.footprint.color),
+          transparent: true,
+          opacity: 0.14,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      );
+      fpGroup.add(fpLine, fpFill);
+      fpGroup.visible = false;
+      scene.add(fpGroup);
+      footprintRef.current = fpGroup;
+
+      // Vision 4D blocks group (/vision/blocks_4d)
+      const visionGroup = new THREE.Group();
+      scene.add(visionGroup);
+      visionGroupRef.current = visionGroup;
 
       // Target pose arrow (/mcu_bridge/target_pose)
       const targetArrow = makePoseArrow(configRef.current.targetPose.color, 0.75);
@@ -768,6 +893,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       }
       updatePoseObject(odomArrowRef.current, lastOdomRef.current, config.odom.enabled);
       updatePoseObject(targetArrowRef.current, lastTargetRef.current, config.targetPose.enabled);
+      updateVisionBlocks();
       for (const pkt of lastPathsRef.current.values()) {
         updatePathLine(pkt);
       }
