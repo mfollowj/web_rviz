@@ -91,6 +91,7 @@ export function App() {
   const [bridgeHz, setBridgeHz] = useState(6);
   const [bridgeStep, setBridgeStep] = useState(2);
   const [debugImgUrl, setDebugImgUrl] = useState<string | null>(null);
+  const [flipDebugImg, setFlipDebugImg] = useState<boolean>(false);
   const debugImgUrlRef = useRef<string | null>(null);
   // Throttled HUD ref so high-frequency odom/cloud/cursor packets never spam React re-renders
   const hudRef = useRef({
@@ -202,9 +203,9 @@ export function App() {
         const st = blk.overall_pose_state ?? 'UNCLEAR_4D';
         const w = stateWeight(st);
 
-        // Spatial association within 0.35m (same frame)
+        // Spatial association within 0.22m (smaller than 0.35m block edge so stacked/adjacent blocks never merge)
         let best: BlockMemoryEntry | null = null;
-        let bestDist = 0.35;
+        let bestDist = 0.22;
         for (const e of mem) {
           const ex = e.sumX / e.sumW;
           const ey = e.sumY / e.sumW;
@@ -1438,8 +1439,25 @@ function wrapToPi(rad: number): number {
           )}
           {config.visionImage.enabled && debugImgUrl && (
             <div className="rviz-pip-image">
-              <div className="rviz-pip-header">/vision/debug_image</div>
-              <img src={debugImgUrl} alt="vision debug" />
+              <div
+                className="rviz-pip-header"
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+              >
+                <span>/vision/debug_image</span>
+                <button
+                  className="tele-nav-btn"
+                  style={{ height: 16, fontSize: 9, padding: '0 5px' }}
+                  onClick={() => setFlipDebugImg((v) => !v)}
+                  title="旋转相机画面 180°（仅影响显示）"
+                >
+                  {flipDebugImg ? '已翻转180°' : '翻转180°'}
+                </button>
+              </div>
+              <img
+                src={debugImgUrl}
+                alt="vision debug"
+                style={flipDebugImg ? { transform: 'rotate(180deg)' } : undefined}
+              />
             </div>
           )}
         </main>
