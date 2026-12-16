@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Box,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -9,6 +10,7 @@ import {
   OctagonX,
   Plug,
   PlugZap,
+  Radar,
   RotateCcw,
   Trash2,
 } from 'lucide-react';
@@ -32,31 +34,73 @@ export interface RobotProfile {
   id: string;
   label: string;
   wsUrl: string;
+  hasLidar?: boolean;
+  hasVision?: boolean;
 }
 
 const DEFAULT_ROBOTS: RobotProfile[] = [
+  { id: 'br', label: 'BR (192.168.43.228 · D43)', wsUrl: 'ws://192.168.43.228:8765' },
   { id: 'tr', label: 'TR (192.168.10.10 · D42)', wsUrl: 'ws://192.168.10.10:8765' },
-  { id: 'br', label: 'BR (192.168.10.24 · D43)', wsUrl: 'ws://192.168.10.24:8765' },
-  { id: 'tr_tunnel', label: 'TR (SSH 隧道 18766)', wsUrl: 'ws://127.0.0.1:18766' },
 ];
+
+interface BlockMemoryEntry {
+  id: number;
+  class_id: number;
+  class_name: string;
+  edge_m: number;
+  best_state: string;
+  frame_id: string;
+  sumW: number;
+  sumX: number;
+  sumY: number;
+  sumZ: number;
+  sumSin: number;
+  sumCos: number;
+  samples: number;
+  lastSeenMs: number;
+}
+
+function stateWeight(state?: string): number {
+  if (state === 'CLEAR_4D') return 3.0;
+  if (state === 'SINGLE_PLANE_4D') return 1.0;
+  return 0.3;
+}
 
 export function App() {
   const viewportRef = useRef<RvizViewportHandle>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const mockRef = useRef<MockLivoSimulator | null>(null);
+  const blockMemRef = useRef<BlockMemoryEntry[]>([]);
+  const nextBlockIdRef = useRef<number>(1);
+  const activeDirectGoalRef = useRef<{ x: number; y: number; frameId: string } | null>(null);
 
   const [robots, setRobots] = useState<RobotProfile[]>(DEFAULT_ROBOTS);
-  const [activeRobotId, setActiveRobotId] = useState<string>('tr');
+  const [activeRobotId, setActiveRobotId] = useState<string>('br');
   const [connectedRobotId, setConnectedRobotId] = useState<string>('');
+  const [scanning, setScanning] = useState<boolean>(false);
   const activeRobot = robots.find((r) => r.id === activeRobotId) ?? robots[0];
   const [wsUrl, setWsUrl] = useState(activeRobot.wsUrl);
   const [config, setConfig] = useState<DisplayConfig>(DEFAULT_DISPLAY_CONFIG);
   const [toolMode, setToolMode] = useState<ToolMode>('interact');
+  const [goalTopic, setGoalTopic] = useState<'/mcu_bridge/target_pose' | '/goal_pose'>(
+    '/mcu_bridge/target_pose'
+  );
+  const [blockDistCm, setBlockDistCm] = useState<number>(100);
+  const [alignCamera, setAlignCamera] = useState<boolean>(true);
   const [frames, setFrames] = useState<string[]>(['odom', 'map', 'base_link']);
-  const [bridgeHz, setBridgeHz] = useState(10);
-  const [bridgeStep, setBridgeStep] = useState(1);
+  const [bridgeHz, setBridgeHz] = useState(6);
+  const [bridgeStep, setBridgeStep] = useState(2);
   const [debugImgUrl, setDebugImgUrl] = useState<string | null>(null);
   const debugImgUrlRef = useRef<string | null>(null);
+  // Throttled HUD ref so high-frequency odom/cloud/cursor packets never spam React re-renders
+  const hudRef = useRef({
+    liveCloudCount: 0,
+    priorCloudCount: 0,
+    fps: 0,
+    odomPose: null as { x: number; y: number; z: number; yawDeg: number } | null,
+    cursorPos: null as { x: number; y: number } | null,
+    dirty: false,
+  });
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({
     global: true,
@@ -88,30 +132,150 @@ export function App() {
   const toggleExpand = (key: string) =>
     setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
 
+  // Flush throttled HUD stats to React at 5 Hz (keeps 3D WebGL smooth at 60 FPS)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!hudRef.current.dirty) return;
+      hudRef.current.dirty = false;
+      setStats((s) => ({
+        ...s,
+        liveCloudCount: hudRef.current.liveCloudCount,
+        priorCloudCount: hudRef.current.priorCloudCount,
+        fps: hudRef.current.fps,
+        odomPose: hudRef.current.odomPose,
+        cursorPos: hudRef.current.cursorPos,
+      }));
+    }, 200);
+    return () => window.clearInterval(id);
+  }, []);
+
   const streamCallbacks: StreamCallbacks = {
     onPointCloud: (pkt) => {
       viewportRef.current?.pushPointCloud(pkt);
       if (pkt.topic === '/Laser_map') {
-        setStats((s) => ({ ...s, priorCloudCount: pkt.count }));
+        hudRef.current.priorCloudCount = pkt.count;
       } else {
-        setStats((s) => ({ ...s, liveCloudCount: pkt.count }));
+        hudRef.current.liveCloudCount = pkt.count;
       }
+      hudRef.current.dirty = true;
     },
     onMap: (pkt) => viewportRef.current?.pushMap(pkt),
     onOdom: (pkt) => {
       viewportRef.current?.pushOdom(pkt);
       const { x, y, z, qx, qy, qz, qw } = pkt.pose;
-      setStats((s) => ({
-        ...s,
-        odomPose: { x, y, z, yawDeg: quatToYawDeg(qx, qy, qz, qw) },
-      }));
+      const g = activeDirectGoalRef.current;
+      if (g) {
+        const dist = Math.hypot(g.x - x, g.y - y);
+        if (dist < 0.08) {
+          activeDirectGoalRef.current = null;
+          viewportRef.current?.pushPath({ topic: '/plan', frame_id: g.frameId, points: [] });
+        } else {
+          viewportRef.current?.pushPath({
+            topic: '/plan',
+            frame_id: g.frameId,
+            points: [
+              [x, y, 0.08],
+              [g.x, g.y, 0.08],
+            ],
+          });
+        }
+      }
+      hudRef.current.odomPose = { x, y, z, yawDeg: quatToYawDeg(qx, qy, qz, qw) };
+      hudRef.current.dirty = true;
     },
     onPath: (pkt) => viewportRef.current?.pushPath(pkt),
     onPose: (pkt) => viewportRef.current?.pushPose(pkt),
     onTF: (items) => viewportRef.current?.pushTF(items),
     onVisionBlocks: (pkt) => {
-      viewportRef.current?.pushVisionBlocks(pkt);
-      setStats((s) => ({ ...s, visionBlocks: pkt.blocks }));
+      const now = performance.now();
+      const mem = blockMemRef.current;
+      for (const blk of pkt.blocks) {
+        const p4 = blk.pose_4d;
+        if (!p4 || p4.x_m == null || p4.y_m == null || p4.z_m == null) continue;
+        const x = p4.x_m;
+        const y = p4.y_m;
+        const z = p4.z_m;
+        const yaw = p4.yaw_rad ?? 0;
+        const cid = blk.class_id ?? 0;
+        const cname = blk.class_name ?? `cls${cid}`;
+        const edge = blk.edge_m ?? 0.35;
+        const st = blk.overall_pose_state ?? 'UNCLEAR_4D';
+        const w = stateWeight(st);
+
+        // Spatial association within 0.35m (same frame)
+        let best: BlockMemoryEntry | null = null;
+        let bestDist = 0.35;
+        for (const e of mem) {
+          const ex = e.sumX / e.sumW;
+          const ey = e.sumY / e.sumW;
+          const ez = e.sumZ / e.sumW;
+          const d = Math.hypot(x - ex, y - ey, z - ez);
+          if (d < bestDist) {
+            bestDist = d;
+            best = e;
+          }
+        }
+
+        if (best) {
+          // Cap total weight so newer observations still adapt gently while averaging out jitter
+          const decay = best.sumW > 60 ? 0.96 : 1.0;
+          best.sumW = best.sumW * decay + w;
+          best.sumX = best.sumX * decay + x * w;
+          best.sumY = best.sumY * decay + y * w;
+          best.sumZ = best.sumZ * decay + z * w;
+          best.sumSin = best.sumSin * decay + Math.sin(yaw) * w;
+          best.sumCos = best.sumCos * decay + Math.cos(yaw) * w;
+          best.samples += 1;
+          best.lastSeenMs = now;
+          if (stateWeight(st) >= stateWeight(best.best_state)) {
+            best.best_state = st;
+            best.class_id = cid;
+            best.class_name = cname;
+          }
+        } else {
+          mem.push({
+            id: nextBlockIdRef.current++,
+            class_id: cid,
+            class_name: cname,
+            edge_m: edge,
+            best_state: st,
+            frame_id: pkt.frame_id,
+            sumW: w,
+            sumX: x * w,
+            sumY: y * w,
+            sumZ: z * w,
+            sumSin: Math.sin(yaw) * w,
+            sumCos: Math.cos(yaw) * w,
+            samples: 1,
+            lastSeenMs: now,
+          });
+        }
+      }
+
+      const fused = mem.map((e) => {
+        const yawRad = Math.atan2(e.sumSin, e.sumCos);
+        return {
+          class_id: e.class_id,
+          class_name: e.class_name,
+          edge_m: e.edge_m,
+          overall_pose_state: e.best_state,
+          samples: e.samples,
+          pose_4d: {
+            x_m: e.sumX / e.sumW,
+            y_m: e.sumY / e.sumW,
+            z_m: e.sumZ / e.sumW,
+            yaw_rad: yawRad,
+            yaw_deg: (yawRad * 180) / Math.PI,
+          },
+        };
+      });
+
+      viewportRef.current?.pushVisionBlocks({
+        topic: pkt.topic,
+        frame_id: mem[0]?.frame_id ?? pkt.frame_id,
+        blocks: fused,
+      });
+      setStats((s) => ({ ...s, visionBlocks: fused }));
     },
     onMcuStatus: (text) => setStats((s) => ({ ...s, mcuStatus: text })),
     onAck: (detail) => setStats((s) => ({ ...s, lastAck: detail })),
@@ -161,6 +325,8 @@ export function App() {
     const targetUrl = overrideUrl ?? wsUrl;
     stopMock();
     wsRef.current?.close();
+    blockMemRef.current = [];
+    activeDirectGoalRef.current = null;
     viewportRef.current?.clearAll();
     setConnectedRobotId('');
 
@@ -294,14 +460,83 @@ export function App() {
     }
   }, [stopMock, wsUrl]);
 
-  // Start in Mock mode by default so page is alive immediately on open
+  const scanLanRobots = useCallback(
+    async (autoConnect: boolean, fallbackMock: boolean) => {
+      setScanning(true);
+      setStats((s) => ({ ...s, lastAck: '正在自动扫描当前 Wi-Fi / 热点网段下的雷达设备...' }));
+      try {
+        const res = await fetch('/api/discover');
+        const data = (await res.json()) as {
+          subnets?: string[];
+          robots?: Array<{
+            ip: string;
+            port: number;
+            wsUrl: string;
+            robot_id: string;
+            ros_domain_id: number;
+            has_lidar: boolean;
+            has_vision: boolean;
+          }>;
+        };
+        const found = data.robots ?? [];
+        if (found.length > 0) {
+          const profiles: RobotProfile[] = found.map((r) => {
+            const tags: string[] = [];
+            if (r.has_lidar) tags.push('雷达在线');
+            if (r.has_vision) tags.push('视觉');
+            const badge = tags.length > 0 ? `[${tags.join('+')}] ` : '';
+            return {
+              id: `${r.robot_id}_${r.ip}`,
+              label: `${badge}${r.robot_id} (${r.ip} · D${r.ros_domain_id})`,
+              wsUrl: r.wsUrl,
+              hasLidar: r.has_lidar,
+              hasVision: r.has_vision,
+            };
+          });
+          setRobots(profiles);
+          const best = profiles.find((p) => p.hasLidar) ?? profiles[0];
+          setActiveRobotId(best.id);
+          setWsUrl(best.wsUrl);
+          setStats((s) => ({
+            ...s,
+            lastAck: `扫描到 ${found.length} 台设备（网段 ${(data.subnets ?? []).join(', ')}），已选中 ${best.label}`,
+          }));
+          if (autoConnect) {
+            connectWs(best.wsUrl);
+          }
+        } else {
+          const subText = (data.subnets ?? []).map((s) => `${s}.*`).join(', ') || '无可用局域网';
+          if (fallbackMock) {
+            startMock();
+            setStats((s) => ({
+              ...s,
+              lastAck: `未在 ${subText} 发现运行桥接的车机，已自动进入 Mock 演示模式（点右上角「扫描」可重试）`,
+            }));
+          } else {
+            setStats((s) => ({
+              ...s,
+              lastAck: `扫描完成（${subText}）：暂未发现端口 8765 的车机桥接`,
+            }));
+          }
+        }
+      } catch {
+        if (fallbackMock) startMock();
+      } finally {
+        setScanning(false);
+      }
+    },
+    [connectWs, startMock]
+  );
+
+  // Auto-discover robots on current Wi-Fi / hotspot on startup; fall back to Mock if none found
   useEffect(() => {
-    startMock();
+    void scanLanRobots(true, true);
     return () => {
       stopMock();
       wsRef.current?.close();
     };
-  }, [startMock, stopMock]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const sendCommand = (payload: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -335,11 +570,31 @@ export function App() {
     setWsUrl(newRobot.wsUrl);
   };
 
+  const updateDirectGoalVisual = (gx: number, gy: number) => {
+    if (goalTopic === '/mcu_bridge/target_pose') {
+      activeDirectGoalRef.current = { x: gx, y: gy, frameId: config.fixedFrame };
+      const latestPose = hudRef.current.odomPose ?? stats.odomPose;
+      const rx = latestPose?.x ?? 0;
+      const ry = latestPose?.y ?? 0;
+      viewportRef.current?.pushPath({
+        topic: '/plan',
+        frame_id: config.fixedFrame,
+        points: [
+          [rx, ry, 0.08],
+          [gx, gy, 0.08],
+        ],
+      });
+    } else {
+      activeDirectGoalRef.current = null;
+    }
+  };
+
   const handleGoalPose = (x: number, y: number, yaw: number) => {
     if (stats.mockMode && mockRef.current) {
       mockRef.current.setGoal(x, y, yaw);
     } else {
-      sendCommand({ type: 'goal_pose', frame_id: config.fixedFrame, x, y, yaw });
+      sendCommand({ type: 'goal_pose', topic: goalTopic, frame_id: config.fixedFrame, x, y, yaw });
+      updateDirectGoalVisual(x, y);
     }
     // Auto return to Interact mode like RViz2 (safety against accidental clicks)
     setToolMode('interact');
@@ -355,11 +610,95 @@ export function App() {
   };
 
   const handleClearGoal = () => {
+    activeDirectGoalRef.current = null;
+    viewportRef.current?.pushPath({ topic: '/plan', frame_id: config.fixedFrame, points: [] });
     if (stats.mockMode && mockRef.current) {
       mockRef.current.clearGoal();
     } else {
       sendCommand({ type: 'clear_goal' });
     }
+  };
+
+function wrapToPi(rad: number): number {
+  let a = rad;
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
+}
+
+  /**
+   * Compute approach pose strictly perpendicular to the nearest face of the block
+   * (robot front plane parallel to block face) at `blockDistCm` cm stand-off.
+   * Uses `blockYawRad` (90° symmetric square faces) to pick the outward face normal closest
+   * to the current camera/robot side, then compensates for `base_link -> camera` TF offset.
+   */
+  const navigateToBlockCenter = (
+    bx: number,
+    by: number,
+    label: string,
+    blockYawRad?: number | null
+  ) => {
+    const distM = Math.max(0.1, (Number(blockDistCm) || 100) / 100.0);
+    const latestPose = hudRef.current.odomPose ?? stats.odomPose;
+    const rx = latestPose?.x ?? 0;
+    const ry = latestPose?.y ?? 0;
+    const curYaw = ((latestPose?.yawDeg ?? 0) * Math.PI) / 180;
+    const camOff = alignCamera ? viewportRef.current?.getCameraOffsetInBase() ?? null : null;
+
+    // Reference point: camera world position when alignCamera is on, else base_link
+    const refX = camOff ? rx + (camOff.x * Math.cos(curYaw) - camOff.y * Math.sin(curYaw)) : rx;
+    const refY = camOff ? ry + (camOff.x * Math.sin(curYaw) + camOff.y * Math.cos(curYaw)) : ry;
+
+    const approachAngle = Math.atan2(refY - by, refX - bx);
+    let faceNormal = approachAngle;
+    let alignNote = '连线';
+
+    if (blockYawRad != null && Number.isFinite(blockYawRad)) {
+      // Square block has 4 outward face normals spaced by 90°; pick the one facing the robot
+      let bestErr = Infinity;
+      for (let k = 0; k < 4; k++) {
+        const cand = wrapToPi(blockYawRad + (k * Math.PI) / 2);
+        const err = Math.abs(wrapToPi(cand - approachAngle));
+        if (err < bestErr) {
+          bestErr = err;
+          faceNormal = cand;
+        }
+      }
+      alignNote = `平行平面(${((faceNormal * 180) / Math.PI).toFixed(1)}°)`;
+    }
+
+    const targetRefX = bx + Math.cos(faceNormal) * distM;
+    const targetRefY = by + Math.sin(faceNormal) * distM;
+    const yaw = wrapToPi(faceNormal + Math.PI);
+
+    let gx = targetRefX;
+    let gy = targetRefY;
+    let offsetNote = '';
+    if (camOff) {
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      gx -= camOff.x * c - camOff.y * s;
+      gy -= camOff.x * s + camOff.y * c;
+      offsetNote = ` [以相机为中心]`;
+    }
+
+    if (stats.mockMode && mockRef.current) {
+      mockRef.current.setGoal(gx, gy, yaw);
+    } else {
+      sendCommand({ type: 'goal_pose', topic: goalTopic, frame_id: config.fixedFrame, x: gx, y: gy, yaw });
+      updateDirectGoalVisual(gx, gy);
+    }
+    setStats((s) => ({
+      ...s,
+      lastAck: `一键导航 [${label}] ${alignNote} ${(distM * 100).toFixed(0)}cm${offsetNote} -> (${gx.toFixed(2)}, ${gy.toFixed(2)}), yaw=${((yaw * 180) / Math.PI).toFixed(1)}°`,
+    }));
+    setToolMode('interact');
+  };
+
+  const handleBlockSelected = (blockIndex: number, worldCenter: { x: number; y: number; z: number }) => {
+    const blk = stats.visionBlocks[blockIndex];
+    const label = blk?.class_name ?? `block_${blockIndex + 1}`;
+    navigateToBlockCenter(worldCenter.x, worldCenter.y, label, blk?.pose_4d?.yaw_rad);
   };
 
   const pushBridgeConfig = (hz: number, step: number) => {
@@ -368,12 +707,13 @@ export function App() {
     sendCommand({ type: 'config', live_cloud_hz: hz, live_cloud_step: step });
   };
 
-  // Keyboard shortcuts matching RViz2 (g = 2D Nav Goal, p = 2D Pose Estimate, Esc = Interact)
+  // Keyboard shortcuts matching RViz2 (g = 2D Nav Goal, p = 2D Pose Estimate, b = Select Block, Esc = Interact)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       if (e.key === 'g' || e.key === 'G') setToolMode('nav_goal');
       else if (e.key === 'p' || e.key === 'P') setToolMode('pose_estimate');
+      else if (e.key === 'b' || e.key === 'B') setToolMode('select_block');
       else if (e.key === 'Escape') setToolMode('interact');
     };
     window.addEventListener('keydown', onKey);
@@ -404,10 +744,30 @@ export function App() {
           <button
             className={`rviz-btn ${toolMode === 'nav_goal' ? 'active-goal' : ''}`}
             onClick={() => setToolMode('nav_goal')}
-            title="在地图上拖拽发布 /goal_pose 目标点 (快捷键 G)"
+            title={`在地图上拖拽发布目标点到 ${goalTopic} (快捷键 G)`}
           >
             <Navigation size={14} />
             <span>2D Nav Goal</span>
+          </button>
+          <select
+            className="rviz-robot-select"
+            style={{ maxWidth: 130 }}
+            value={goalTopic}
+            onChange={(e) =>
+              setGoalTopic(e.target.value as '/mcu_bridge/target_pose' | '/goal_pose')
+            }
+            title="选择 2D Nav Goal 下发的目标话题：直发 MCU 或走 Nav2 规划"
+          >
+            <option value="/mcu_bridge/target_pose">直发MCU</option>
+            <option value="/goal_pose">Nav2规划</option>
+          </select>
+          <button
+            className={`rviz-btn ${toolMode === 'select_block' ? 'active-block' : ''}`}
+            onClick={() => setToolMode('select_block')}
+            title={`点击 3D 视口中的相机识别物块框，一键导航至正对其几何中心前方 ${blockDistCm}cm 处 (快捷键 B)`}
+          >
+            <Box size={14} />
+            <span>选框导航({blockDistCm}cm)</span>
           </button>
           <button
             className="rviz-btn danger"
@@ -450,8 +810,17 @@ export function App() {
 
         <div className="rviz-spacer" />
 
-        {/* Connection Bar with Multi-Robot Isolation */}
+        {/* Connection Bar with Auto-Discovery & Multi-Robot Isolation */}
         <div className="rviz-conn-bar">
+          <button
+            className="rviz-btn"
+            onClick={() => void scanLanRobots(true, false)}
+            disabled={scanning}
+            title="自动扫描当前 Wi-Fi / 热点网段下带雷达数据的车机并自动连接"
+          >
+            <Radar size={14} />
+            <span>{scanning ? '扫描中...' : '扫描'}</span>
+          </button>
           <select
             className="rviz-robot-select"
             value={activeRobotId}
@@ -963,18 +1332,77 @@ export function App() {
             )}
             {stats.visionBlocks.length > 0 && (
               <div className="tele-blocks">
-                <div className="tele-title" style={{ marginTop: 6 }}>
-                  Vision 4D Blocks ({stats.visionBlocks.length})
+                <div className="tele-blocks-head">
+                  <span className="tele-title" style={{ marginBottom: 0 }}>
+                    Vision 4D Blocks ({stats.visionBlocks.length})
+                  </span>
+                  <label className="tele-dist-label" title="开启后自动扣除 base_link->camera 外参偏移，让相机正对物块">
+                    <input
+                      type="checkbox"
+                      style={{ width: 'auto' }}
+                      checked={alignCamera}
+                      onChange={(e) => setAlignCamera(e.target.checked)}
+                    />
+                    <span>对相机</span>
+                  </label>
+                  <label className="tele-dist-label" title="导航停在物块几何中心前方的距离（厘米）">
+                    <span>距</span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={200}
+                      step={5}
+                      value={blockDistCm}
+                      onChange={(e) => setBlockDistCm(Number(e.target.value) || 100)}
+                    />
+                    <span>cm</span>
+                  </label>
+                  <button
+                    className="tele-nav-btn"
+                    style={{ background: '#4e342e', borderColor: '#8d6e63' }}
+                    onClick={() => {
+                      blockMemRef.current = [];
+                      viewportRef.current?.pushVisionBlocks({
+                        topic: '/vision/blocks_4d',
+                        frame_id: config.fixedFrame,
+                        blocks: [],
+                      });
+                      setStats((s) => ({ ...s, visionBlocks: [] }));
+                    }}
+                    title="清空已记忆融合的多视角物块位姿"
+                  >
+                    清记忆
+                  </button>
                 </div>
-                {stats.visionBlocks.slice(0, 4).map((b, i) => (
-                  <div key={i} className="tele-block-row">
-                    <span>{b.class_name ?? `cls${b.class_id ?? 0}`}</span>
-                    <span>
-                      ({b.pose_4d?.x_m?.toFixed(2) ?? '-'}, {b.pose_4d?.y_m?.toFixed(2) ?? '-'},{' '}
-                      {b.pose_4d?.z_m?.toFixed(2) ?? '-'})
-                    </span>
-                  </div>
-                ))}
+                {stats.visionBlocks.slice(0, 6).map((b, i) => {
+                  const hasPos = b.pose_4d?.x_m != null && b.pose_4d?.y_m != null;
+                  const label = b.class_name ?? `cls${b.class_id ?? 0}`;
+                  return (
+                    <div key={i} className="tele-block-row">
+                      <span>
+                        {label}
+                        {b.samples ? `[${b.samples}]` : ''} ({b.pose_4d?.x_m?.toFixed(2) ?? '-'},{' '}
+                        {b.pose_4d?.y_m?.toFixed(2) ?? '-'})
+                      </span>
+                      {hasPos && (
+                        <button
+                          className="tele-nav-btn"
+                          onClick={() =>
+                            navigateToBlockCenter(
+                              b.pose_4d!.x_m!,
+                              b.pose_4d!.y_m!,
+                              label,
+                              b.pose_4d?.yaw_rad
+                            )
+                          }
+                          title={`一键平行正对 ${label} 物块平面并保持 ${blockDistCm}cm 距离`}
+                        >
+                          导航
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -988,15 +1416,24 @@ export function App() {
             toolMode={toolMode}
             onGoalPose={handleGoalPose}
             onInitialPose={handleInitialPose}
-            onCursorMove={(pos) => setStats((s) => ({ ...s, cursorPos: pos }))}
-            onFpsUpdate={(fps) => setStats((s) => ({ ...s, fps }))}
+            onBlockSelected={handleBlockSelected}
+            onCursorMove={(pos) => {
+              hudRef.current.cursorPos = pos;
+              hudRef.current.dirty = true;
+            }}
+            onFpsUpdate={(fps) => {
+              hudRef.current.fps = fps;
+              hudRef.current.dirty = true;
+            }}
             onFramesDiscovered={(f) => setFrames(f)}
           />
           {toolMode !== 'interact' && (
             <div className={`rviz-mode-banner ${toolMode}`}>
               {toolMode === 'nav_goal'
-                ? `[${connectedRobotId || activeRobot.label}] 2D Nav Goal (${config.fixedFrame})：按住左键拖拽确定位置与朝向，松手发送到 /goal_pose (Esc 取消)`
-                : `[${connectedRobotId || activeRobot.label}] 2D Pose Estimate (${config.fixedFrame})：按住左键拖拽设置初始位姿到 /initialpose (Esc 取消)`}
+                ? `[${connectedRobotId || activeRobot.label}] 2D Nav Goal (${config.fixedFrame})：按住左键拖拽确定位置与朝向，松手发送到 ${goalTopic} (Esc 取消)`
+                : toolMode === 'select_block'
+                  ? `[${connectedRobotId || activeRobot.label}] 选框导航：直接点击 3D 视口中的任意识别物块框，将自动导航至正对其几何中心前方 ${blockDistCm}cm 处 (Esc 取消)`
+                  : `[${connectedRobotId || activeRobot.label}] 2D Pose Estimate (${config.fixedFrame})：按住左键拖拽设置初始位姿到 /initialpose (Esc 取消)`}
             </div>
           )}
           {config.visionImage.enabled && debugImgUrl && (

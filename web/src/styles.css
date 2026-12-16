@@ -105,6 +105,12 @@ body,
   color: #fff;
 }
 
+.rviz-btn.active-block {
+  background: #00838f;
+  border-color: #26c6da;
+  color: #fff;
+}
+
 .rviz-btn.primary {
   background: #1e6cb8;
   border-color: #3a8ee6;
@@ -343,11 +349,56 @@ body,
 
 .tele-block-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   font-family: Consolas, monospace;
   font-size: 10px;
   color: #80deea;
-  margin-top: 2px;
+  margin-top: 3px;
+  gap: 6px;
+}
+
+.tele-blocks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  margin-bottom: 3px;
+}
+
+.tele-dist-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.tele-dist-label input {
+  width: 42px;
+  height: 18px;
+  background: var(--bg-input);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 0 3px;
+  font-size: 10px;
+}
+
+.tele-nav-btn {
+  padding: 1px 6px;
+  height: 18px;
+  background: #006978;
+  color: #fff;
+  border: 1px solid #26c6da;
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.tele-nav-btn:hover {
+  background: #00838f;
 }
 
 .rviz-pip-image {
@@ -421,6 +472,10 @@ body,
 
 .rviz-mode-banner.pose_estimate {
   background: rgba(46, 125, 50, 0.9);
+}
+
+.rviz-mode-banner.select_block {
+  background: rgba(0, 131, 143, 0.92);
 }
 
 /* Bottom Status Bar */

@@ -36,6 +36,7 @@ export interface RvizViewportHandle {
   resetView: () => void;
   setTopDownView: () => void;
   getAvailableFrames: () => string[];
+  getCameraOffsetInBase: () => { x: number; y: number } | null;
 }
 
 interface Props {
@@ -43,6 +44,7 @@ interface Props {
   toolMode: ToolMode;
   onGoalPose: (x: number, y: number, yaw: number) => void;
   onInitialPose: (x: number, y: number, yaw: number) => void;
+  onBlockSelected: (blockIndex: number, worldCenter: { x: number; y: number; z: number }) => void;
   onCursorMove: (pos: { x: number; y: number } | null) => void;
   onFpsUpdate: (fps: number) => void;
   onFramesDiscovered: (frames: string[]) => void;
@@ -110,6 +112,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       toolMode,
       onGoalPose,
       onInitialPose,
+      onBlockSelected,
       onCursorMove,
       onFpsUpdate,
       onFramesDiscovered,
@@ -126,6 +129,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
     const cbRef = useRef({
       onGoalPose,
       onInitialPose,
+      onBlockSelected,
       onCursorMove,
       onFpsUpdate,
       onFramesDiscovered,
@@ -133,13 +137,19 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
     cbRef.current = {
       onGoalPose,
       onInitialPose,
+      onBlockSelected,
       onCursorMove,
       onFpsUpdate,
       onFramesDiscovered,
     };
 
     const tfTreeRef = useRef(new TFTree());
-    const liveChunksRef = useRef<CloudScanChunk[]>([]);
+    // Pre-allocated zero-GC ring buffer for live pointcloud (80k points)
+    const RING_CAP = 80000;
+    const ringPosRef = useRef<Float32Array>(new Float32Array(RING_CAP * 3));
+    const ringColRef = useRef<Float32Array>(new Float32Array(RING_CAP * 3));
+    const ringHeadRef = useRef<number>(0);
+    const ringCountRef = useRef<number>(0);
     const lastPriorPktRef = useRef<PointCloudPacket | null>(null);
     const lastMapPktRef = useRef<MapPacket | null>(null);
 
@@ -167,28 +177,15 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
     const lastVisionRef = useRef<VisionBlocksPacket | null>(null);
     const lastPathsRef = useRef<Map<string, PathPacket>>(new Map());
 
-    const rebuildLiveCloudBuffer = () => {
+    const appendLiveCloudToRing = (pkt: PointCloudPacket) => {
       const ptsObj = livePointsRef.current;
       if (!ptsObj) return;
       const cfg = configRef.current;
-      const now = performance.now() * 1e-3;
-      const decay = cfg.liveCloud.decaySec;
-
-      if (decay > 0) {
-        liveChunksRef.current = liveChunksRef.current.filter((c) => now - c.time <= decay);
-      } else if (liveChunksRef.current.length > 1) {
-        liveChunksRef.current = liveChunksRef.current.slice(-1);
-      }
-
-      const chunks = liveChunksRef.current;
-      let total = 0;
-      for (const c of chunks) total += c.count;
-      const maxPts = Math.max(1000, cfg.liveCloud.maxPoints);
-      const stride = total > maxPts ? Math.ceil(total / maxPts) : 1;
-      const outCount = Math.ceil(total / stride);
-
-      const posArr = new Float32Array(outCount * 3);
-      const colArr = new Float32Array(outCount * 3);
+      const posArr = ringPosRef.current;
+      const colArr = ringColRef.current;
+      const mat = tfTreeRef.current.lookup(cfg.fixedFrame, pkt.frame_id);
+      const useMat = mat !== null;
+      const d = pkt.data;
       const rgb: [number, number, number] = [1, 1, 1];
       const flat = hexToRgb01(cfg.liveCloud.flatColor);
       const minV = cfg.liveCloud.minVal;
@@ -196,40 +193,58 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       const mode = cfg.liveCloud.colorMode;
       const vec = new THREE.Vector3();
 
-      let idx = 0;
-      for (const chunk of chunks) {
-        const mat = tfTreeRef.current.lookup(cfg.fixedFrame, chunk.frameId);
-        const useMat = mat !== null;
-        const d = chunk.data;
-        for (let i = 0; i < chunk.count; i += stride) {
-          if (idx >= outCount) break;
-          const base = i * 4;
-          vec.set(d[base], d[base + 1], d[base + 2]);
-          if (useMat) vec.applyMatrix4(mat!);
-          posArr[idx * 3] = vec.x;
-          posArr[idx * 3 + 1] = vec.y;
-          posArr[idx * 3 + 2] = vec.z;
-
-          if (mode === 'FlatColor') {
-            colArr[idx * 3] = flat[0];
-            colArr[idx * 3 + 1] = flat[1];
-            colArr[idx * 3 + 2] = flat[2];
-          } else {
-            const val = mode === 'AxisColorZ' ? vec.z : d[base + 3];
-            rvizRainbow((val - minV) / span, rgb);
-            colArr[idx * 3] = rgb[0];
-            colArr[idx * 3 + 1] = rgb[1];
-            colArr[idx * 3 + 2] = rgb[2];
-          }
-          idx++;
-        }
+      // If decaySec == 0, show only the latest scan (reset ring head)
+      if (cfg.liveCloud.decaySec <= 0) {
+        ringHeadRef.current = 0;
+        ringCountRef.current = 0;
       }
 
+      const cap = Math.min(RING_CAP, Math.max(2000, cfg.liveCloud.maxPoints));
+      let head = ringHeadRef.current % cap;
+      let count = Math.min(ringCountRef.current, cap);
+
+      for (let i = 0; i < pkt.count; i++) {
+        const base = i * 4;
+        vec.set(d[base], d[base + 1], d[base + 2]);
+        if (useMat) vec.applyMatrix4(mat!);
+        const o3 = head * 3;
+        posArr[o3] = vec.x;
+        posArr[o3 + 1] = vec.y;
+        posArr[o3 + 2] = vec.z;
+
+        if (mode === 'FlatColor') {
+          colArr[o3] = flat[0];
+          colArr[o3 + 1] = flat[1];
+          colArr[o3 + 2] = flat[2];
+        } else {
+          const val = mode === 'AxisColorZ' ? vec.z : d[base + 3];
+          rvizRainbow((val - minV) / span, rgb);
+          colArr[o3] = rgb[0];
+          colArr[o3 + 1] = rgb[1];
+          colArr[o3 + 2] = rgb[2];
+        }
+
+        head++;
+        if (head >= cap) head = 0;
+        if (count < cap) count++;
+      }
+
+      ringHeadRef.current = head;
+      ringCountRef.current = count;
+
       const geo = ptsObj.geometry;
-      geo.setAttribute('position', new THREE.BufferAttribute(posArr.subarray(0, idx * 3), 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(colArr.subarray(0, idx * 3), 3));
-      geo.setDrawRange(0, idx);
-      geo.computeBoundingSphere();
+      (geo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      (geo.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+      geo.setDrawRange(0, count);
+    };
+
+    const clearLiveRing = () => {
+      ringHeadRef.current = 0;
+      ringCountRef.current = 0;
+      const ptsObj = livePointsRef.current;
+      if (ptsObj) {
+        ptsObj.geometry.setDrawRange(0, 0);
+      }
     };
 
     const rebuildPriorCloud = () => {
@@ -414,9 +429,9 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         return;
       }
       const tfMat = tfTreeRef.current.lookup(cfg.fixedFrame, pkt.frame_id);
-      for (const blk of pkt.blocks) {
+      pkt.blocks.forEach((blk, blkIdx) => {
         const p4 = blk.pose_4d;
-        if (!p4 || p4.x_m == null || p4.y_m == null || p4.z_m == null) continue;
+        if (!p4 || p4.x_m == null || p4.y_m == null || p4.z_m == null) return;
         const edge = Number(blk.edge_m ?? 0.35);
         const cid = Number(blk.class_id ?? 0);
         const state = String(blk.overall_pose_state ?? 'UNCLEAR_4D');
@@ -450,10 +465,15 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
           new THREE.Vector3(1, 1, 1)
         );
         const finalMat = tfMat ? tfMat.clone().multiply(localMat) : localMat;
+        const worldCenter = new THREE.Vector3().setFromMatrixPosition(finalMat);
+        mesh.userData = {
+          blockIndex: blkIdx,
+          worldCenter: { x: worldCenter.x, y: worldCenter.y, z: worldCenter.z },
+        };
         holder.matrixAutoUpdate = false;
         holder.matrix.copy(finalMat);
         group.add(holder);
-      }
+      });
       group.visible = true;
     };
 
@@ -509,16 +529,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
           lastPriorPktRef.current = pkt;
           rebuildPriorCloud();
         } else {
-          liveChunksRef.current.push({
-            time: performance.now() * 1e-3,
-            frameId: pkt.frame_id,
-            data: pkt.data,
-            count: pkt.count,
-          });
-          if (liveChunksRef.current.length > 180) {
-            liveChunksRef.current.shift();
-          }
-          rebuildLiveCloudBuffer();
+          appendLiveCloudToRing(pkt);
         }
       },
       pushMap(pkt) {
@@ -552,12 +563,10 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         updateVisionBlocks();
       },
       clearLiveCloud() {
-        liveChunksRef.current = [];
-        rebuildLiveCloudBuffer();
+        clearLiveRing();
       },
       clearAll() {
-        liveChunksRef.current = [];
-        rebuildLiveCloudBuffer();
+        clearLiveRing();
         lastPriorPktRef.current = null;
         if (priorPointsRef.current) {
           priorPointsRef.current.geometry.setDrawRange(0, 0);
@@ -603,6 +612,12 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       },
       getAvailableFrames() {
         return tfTreeRef.current.getFrames();
+      },
+      getCameraOffsetInBase() {
+        const mat = tfTreeRef.current.lookup('base_link', 'camera_color_optical_frame');
+        if (!mat) return null;
+        const pos = new THREE.Vector3().setFromMatrixPosition(mat);
+        return { x: pos.x, y: pos.y };
       },
     }));
 
@@ -680,8 +695,15 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       scene.add(priorPts);
       priorPointsRef.current = priorPts;
 
-      // LiveCloud Points
+      // LiveCloud Points (pre-allocated zero-GC ring buffer)
       const liveGeo = new THREE.BufferGeometry();
+      const posAttr = new THREE.BufferAttribute(ringPosRef.current, 3);
+      posAttr.setUsage(THREE.DynamicDrawUsage);
+      const colAttr = new THREE.BufferAttribute(ringColRef.current, 3);
+      colAttr.setUsage(THREE.DynamicDrawUsage);
+      liveGeo.setAttribute('position', posAttr);
+      liveGeo.setAttribute('color', colAttr);
+      liveGeo.setDrawRange(0, 0);
       const liveMat = new THREE.PointsMaterial({
         size: configRef.current.liveCloud.size,
         vertexColors: true,
@@ -764,6 +786,27 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         if (ev.button !== 0) return;
         const mode = toolModeRef.current;
         if (mode === 'interact') return;
+
+        if (mode === 'select_block') {
+          const vGroup = visionGroupRef.current;
+          if (!vGroup || !vGroup.visible) return;
+          const rect = renderer.domElement.getBoundingClientRect();
+          const ndc = new THREE.Vector2(
+            ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+            -((ev.clientY - rect.top) / rect.height) * 2 + 1
+          );
+          raycaster.setFromCamera(ndc, camera);
+          const hits = raycaster.intersectObjects(vGroup.children, true);
+          for (const h of hits) {
+            const ud = h.object.userData;
+            if (ud && typeof ud.blockIndex === 'number' && ud.worldCenter) {
+              cbRef.current.onBlockSelected(ud.blockIndex, ud.worldCenter);
+              return;
+            }
+          }
+          return;
+        }
+
         const pt = getGroundHit(ev);
         if (!pt) return;
         draggingPose = true;
@@ -886,7 +929,6 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       if (livePointsRef.current) {
         livePointsRef.current.visible = config.liveCloud.enabled;
         (livePointsRef.current.material as THREE.PointsMaterial).size = config.liveCloud.size;
-        rebuildLiveCloudBuffer();
       }
       if (mapMeshRef.current) {
         rebuildMapMesh();

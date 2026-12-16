@@ -1,4 +1,4 @@
-export type ToolMode = 'interact' | 'nav_goal' | 'pose_estimate';
+export type ToolMode = 'interact' | 'nav_goal' | 'pose_estimate' | 'select_block';
 
 export type ColorTransformer = 'Intensity' | 'AxisColorZ' | 'FlatColor';
 
@@ -76,6 +76,7 @@ export interface VisionBlock4D {
   class_name?: string;
   edge_m?: number;
   overall_pose_state?: string;
+  samples?: number;
   pose_4d?: {
     x_m?: number | null;
     y_m?: number | null;

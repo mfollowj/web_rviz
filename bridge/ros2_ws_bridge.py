@@ -155,7 +155,14 @@ class SimpleWSClient:
         self.reader = reader
         self.writer = writer
         self.remote_address = writer.get_extra_info("peername")
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
         self._write_lock = asyncio.Lock()
+        self.heavy_in_flight = False
         self.closed = False
 
     async def send(self, payload: Union[str, bytes]) -> None:
@@ -228,7 +235,9 @@ class SimpleWSClient:
 
 
 async def perform_ws_handshake(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    info_provider=None,
 ) -> Optional[SimpleWSClient]:
     try:
         raw_req = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
@@ -237,6 +246,7 @@ async def perform_ws_handshake(
         return None
 
     lines = raw_req.decode("latin1", errors="ignore").split("\r\n")
+    req_line = lines[0] if lines else ""
     headers: Dict[str, str] = {}
     for line in lines[1:]:
         if ":" in line:
@@ -245,6 +255,20 @@ async def perform_ws_handshake(
 
     key = headers.get("sec-websocket-key")
     if not key:
+        # Support lightweight HTTP GET /info probe for zero-config LAN auto-discovery
+        if req_line.startswith("GET /info") and info_provider is not None:
+            body = json.dumps(info_provider(), separators=(",", ":")).encode("utf-8")
+            resp = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return None
         writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
         await writer.drain()
         writer.close()
@@ -274,6 +298,8 @@ class Ros2WsBridgeNode(Node):
         self.prior_map_max_points = int(args.prior_map_max_points)
 
         self._last_sent: Dict[str, float] = {}
+        self._last_lidar_rx: float = 0.0
+        self._last_vision_rx: float = 0.0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_clients: Set[SimpleWSClient] = set()
 
@@ -283,6 +309,7 @@ class Ros2WsBridgeNode(Node):
         self._cache_tf_static: Dict[Tuple[str, str], dict] = {}
         self._cache_mcu_status: Optional[str] = None
         self._cache_lock = threading.Lock()
+        self._active_mcu_target: Optional[PoseStamped] = None
 
         # QoS profiles
         qos_sensor = QoSProfile(
@@ -312,6 +339,9 @@ class Ros2WsBridgeNode(Node):
 
         # Publishers (Web -> ROS 2)
         self.pub_goal = self.create_publisher(PoseStamped, "/goal_pose", 10)
+        self.pub_mcu_target = self.create_publisher(
+            PoseStamped, "/mcu_bridge/target_pose", 10
+        )
         self.pub_init_pose = self.create_publisher(
             PoseWithCovarianceStamped, "/initialpose", 10
         )
@@ -347,11 +377,18 @@ class Ros2WsBridgeNode(Node):
         self.create_subscription(
             Image, "/vision/debug_image", self._on_debug_image, qos_best_effort
         )
-        self.create_subscription(TFMessage, "/tf", self._on_tf, qos_best_effort)
+        # Remove duplicate /tf subscription (Reliable matches both BestEffort/Reliable publishers or keep 1)
         self.create_subscription(TFMessage, "/tf", self._on_tf, qos_sensor)
         self.create_subscription(
             TFMessage, "/tf_static", self._on_tf_static, qos_tf_static
         )
+
+        # Dedicated 10 Hz keepalive thread for /mcu_bridge/target_pose
+        # (independent of rclpy.spin so heavy pointcloud/image callbacks never delay watchdog feed)
+        self._keepalive_thread = threading.Thread(
+            target=self._mcu_target_keepalive_loop, daemon=True
+        )
+        self._keepalive_thread.start()
 
         domain_id = os.environ.get("ROS_DOMAIN_ID", "0")
         self.get_logger().info(
@@ -372,31 +409,57 @@ class Ros2WsBridgeNode(Node):
         self._last_sent[key] = now
         return True
 
-    def _broadcast(self, payload) -> None:
+    def _broadcast(self, payload, droppable: bool = False) -> None:
         if not self._loop or not self._ws_clients:
             return
-        asyncio.run_coroutine_threadsafe(self._async_broadcast(payload), self._loop)
+        asyncio.run_coroutine_threadsafe(
+            self._async_broadcast(payload, droppable=droppable), self._loop
+        )
 
-    async def _async_broadcast(self, payload) -> None:
+    async def _async_broadcast(self, payload, droppable: bool = False) -> None:
         if not self._ws_clients:
             return
         dead = []
         for ws in list(self._ws_clients):
+            if droppable and ws.heavy_in_flight:
+                # Drop stale heavy frame (pointcloud/image) instead of queueing TCP backlog
+                continue
             try:
+                if droppable:
+                    ws.heavy_in_flight = True
                 await ws.send(payload)
             except Exception:
                 dead.append(ws)
+            finally:
+                if droppable:
+                    ws.heavy_in_flight = False
         for ws in dead:
             self._ws_clients.discard(ws)
+
+    def get_discovery_info(self) -> dict:
+        now = time.monotonic()
+        return {
+            "service": "rviz2_web_bridge",
+            "robot_id": self.robot_id,
+            "ros_domain_id": int(os.environ.get("ROS_DOMAIN_ID", "0")),
+            "port": int(self.args.port),
+            "has_lidar": (now - self._last_lidar_rx) < 5.0,
+            "has_vision": (now - self._last_vision_rx) < 5.0,
+            "clients": len(self._ws_clients),
+        }
 
     # ---------------- ROS Callbacks ----------------
 
     def _on_live_cloud(self, msg: PointCloud2) -> None:
+        self._last_lidar_rx = time.monotonic()
         if not self._ws_clients:
             return
         if not self._allow_rate("/cloud_registered", self.live_cloud_hz):
             return
-        pts, count = parse_pointcloud2_xyzi(msg, step=self.live_cloud_step, max_points=25000)
+        # Skip parsing entirely if every client is still draining a previous heavy frame
+        if all(ws.heavy_in_flight for ws in list(self._ws_clients)):
+            return
+        pts, count = parse_pointcloud2_xyzi(msg, step=self.live_cloud_step, max_points=12000)
         if count == 0:
             return
         meta = {
@@ -408,7 +471,7 @@ class Ros2WsBridgeNode(Node):
             "count": count,
             "stride": 4,
         }
-        self._broadcast(pack_binary_frame(meta, pts.tobytes()))
+        self._broadcast(pack_binary_frame(meta, pts.tobytes()), droppable=True)
 
     def _on_prior_cloud(self, msg: PointCloud2) -> None:
         if not self._allow_rate("/Laser_map", 0.5):
@@ -433,6 +496,7 @@ class Ros2WsBridgeNode(Node):
         self._broadcast(frame)
 
     def _on_odom(self, msg: Odometry) -> None:
+        self._last_lidar_rx = time.monotonic()
         if not self._ws_clients:
             return
         if not self._allow_rate("/aft_mapped_to_init", 20.0):
@@ -558,6 +622,7 @@ class Ros2WsBridgeNode(Node):
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
     def _on_vision_blocks(self, msg: String) -> None:
+        self._last_vision_rx = time.monotonic()
         if not self._ws_clients or not self._allow_rate("/vision/blocks_4d", 10.0):
             return
         try:
@@ -576,7 +641,9 @@ class Ros2WsBridgeNode(Node):
     def _on_debug_image(self, msg: Image) -> None:
         if cv2 is None or not self._ws_clients:
             return
-        if not self._allow_rate("/vision/debug_image", 4.0):
+        if not self._allow_rate("/vision/debug_image", 2.5):
+            return
+        if all(ws.heavy_in_flight for ws in list(self._ws_clients)):
             return
         h, w = int(msg.height), int(msg.width)
         if h <= 0 or w <= 0 or not msg.data:
@@ -592,11 +659,11 @@ class Ros2WsBridgeNode(Node):
                 img = arr.reshape((h, msg.step))[:, :w]
             else:
                 return
-            # Resize if wider than 640px to keep Wi-Fi bandwidth low
-            if w > 640:
-                scale = 640.0 / w
-                img = cv2.resize(img, (640, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            # Resize to <=480px wide & quality 55 to keep hotspot Wi-Fi latency ultra-low
+            if w > 480:
+                scale = 480.0 / w
+                img = cv2.resize(img, (480, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
             if not ok:
                 return
             meta = {
@@ -607,7 +674,7 @@ class Ros2WsBridgeNode(Node):
                 "width": int(img.shape[1]),
                 "height": int(img.shape[0]),
             }
-            self._broadcast(pack_binary_frame(meta, buf.tobytes()))
+            self._broadcast(pack_binary_frame(meta, buf.tobytes()), droppable=True)
         except Exception:
             return
 
@@ -651,6 +718,23 @@ class Ros2WsBridgeNode(Node):
         data = {"type": "tf", "robot_id": self.robot_id, "static": True, "transforms": items}
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
+    def _mcu_target_keepalive_loop(self) -> None:
+        while rclpy.ok():
+            time.sleep(0.1)
+            with self._cache_lock:
+                target = self._active_mcu_target
+            if target is None:
+                continue
+            if not self._ws_clients:
+                with self._cache_lock:
+                    self._active_mcu_target = None
+                continue
+            try:
+                target.header.stamp = self.get_clock().now().to_msg()
+                self.pub_mcu_target.publish(target)
+            except Exception:
+                pass
+
     # ---------------- Web -> ROS Commands ----------------
 
     def handle_client_command(self, msg: dict) -> dict:
@@ -665,6 +749,7 @@ class Ros2WsBridgeNode(Node):
                 "detail": f"Rejected: command targeted '{target}', but this bridge is '{self.robot_id}'",
             }
         if cmd == "goal_pose":
+            topic = str(msg.get("topic", "/goal_pose"))
             frame_id = str(msg.get("frame_id", "map"))
             x = float(msg["x"])
             y = float(msg["y"])
@@ -681,15 +766,23 @@ class Ros2WsBridgeNode(Node):
             out.pose.orientation.y = qy
             out.pose.orientation.z = qz
             out.pose.orientation.w = qw
-            self.pub_goal.publish(out)
+            if topic == "/mcu_bridge/target_pose":
+                with self._cache_lock:
+                    self._active_mcu_target = out
+                self.pub_mcu_target.publish(out)
+            else:
+                topic = "/goal_pose"
+                with self._cache_lock:
+                    self._active_mcu_target = None
+                self.pub_goal.publish(out)
             self.get_logger().info(
-                f"[goal_pose] -> /goal_pose ({frame_id}): x={x:.2f}, y={y:.2f}, yaw={math.degrees(yaw):.1f} deg"
+                f"[goal_pose] -> {topic} ({frame_id}): x={x:.2f}, y={y:.2f}, yaw={math.degrees(yaw):.1f} deg"
             )
             return {
                 "type": "ack",
                 "action": "goal_pose",
                 "ok": True,
-                "detail": f"Sent /goal_pose ({frame_id}): ({x:.2f}, {y:.2f}), yaw={math.degrees(yaw):.1f}°",
+                "detail": f"Sent {topic} ({frame_id}): ({x:.2f}, {y:.2f}), yaw={math.degrees(yaw):.1f}°",
             }
 
         if cmd == "initialpose":
@@ -726,6 +819,8 @@ class Ros2WsBridgeNode(Node):
             }
 
         if cmd == "clear_goal":
+            with self._cache_lock:
+                self._active_mcu_target = None
             self.pub_clear_goal.publish(Empty())
             self.get_logger().info("[clear_goal] -> /mcu_bridge/clear")
             return {
@@ -756,7 +851,9 @@ class Ros2WsBridgeNode(Node):
     # ---------------- WebSocket Client Lifecycle ----------------
 
     async def ws_handler(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        websocket = await perform_ws_handshake(reader, writer)
+        websocket = await perform_ws_handshake(
+            reader, writer, info_provider=self.get_discovery_info
+        )
         if websocket is None:
             return
         peer = websocket.remote_address
@@ -814,6 +911,9 @@ class Ros2WsBridgeNode(Node):
             pass
         finally:
             self._ws_clients.discard(websocket)
+            if not self._ws_clients:
+                with self._cache_lock:
+                    self._active_mcu_target = None
             await websocket.close()
             self.get_logger().info(
                 f"[WS] Client disconnected: {peer} (total={len(self._ws_clients)})"
@@ -825,8 +925,8 @@ def main() -> None:
     parser.add_argument("--robot-id", default="", help="Unique robot identifier for multi-robot isolation")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="WebSocket port (default: 8765)")
-    parser.add_argument("--live-cloud-hz", type=float, default=10.0, help="Max /cloud_registered Hz")
-    parser.add_argument("--live-cloud-step", type=int, default=1, help="Downsample stride for /cloud_registered")
+    parser.add_argument("--live-cloud-hz", type=float, default=6.0, help="Max /cloud_registered Hz (default: 6)")
+    parser.add_argument("--live-cloud-step", type=int, default=2, help="Downsample stride for /cloud_registered (default: 2)")
     parser.add_argument("--prior-map-max-points", type=int, default=120000, help="Max points for /Laser_map")
     args = parser.parse_args()
 
