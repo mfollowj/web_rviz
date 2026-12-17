@@ -87,6 +87,9 @@ export function App() {
   );
   const [blockDistCm, setBlockDistCm] = useState<number>(100);
   const [alignCamera, setAlignCamera] = useState<boolean>(true);
+  // MCU-compensated offset from base_link (lidar) -> chassis center (+X forward, +Y left, meters)
+  const [chassisOffX, setChassisOffX] = useState<number>(0.06);
+  const [chassisOffY, setChassisOffY] = useState<number>(-0.26);
   const [frames, setFrames] = useState<string[]>(['odom', 'map', 'base_link']);
   const [bridgeHz, setBridgeHz] = useState(6);
   const [bridgeStep, setBridgeStep] = useState(2);
@@ -646,7 +649,7 @@ function wrapToPi(rad: number): number {
     const curYaw = ((latestPose?.yawDeg ?? 0) * Math.PI) / 180;
     const camOff = alignCamera ? viewportRef.current?.getCameraOffsetInBase() ?? null : null;
 
-    // Reference point: camera world position when alignCamera is on, else base_link
+    // Current camera world position (from base_link odom + full t_base_to_cam)
     const refX = camOff ? rx + (camOff.x * Math.cos(curYaw) - camOff.y * Math.sin(curYaw)) : rx;
     const refY = camOff ? ry + (camOff.x * Math.sin(curYaw) + camOff.y * Math.cos(curYaw)) : ry;
 
@@ -676,11 +679,14 @@ function wrapToPi(rad: number): number {
     let gy = targetRefY;
     let offsetNote = '';
     if (camOff) {
+      // MCU already compensates t_base_to_chassis; only subtract net t_chassis_to_cam = t_base_to_cam - t_base_to_chassis
+      const netDx = camOff.x - chassisOffX;
+      const netDy = camOff.y - chassisOffY;
       const c = Math.cos(yaw);
       const s = Math.sin(yaw);
-      gx -= camOff.x * c - camOff.y * s;
-      gy -= camOff.x * s + camOff.y * c;
-      offsetNote = ` [以相机为中心]`;
+      gx -= netDx * c - netDy * s;
+      gy -= netDx * s + netDy * c;
+      offsetNote = ` [净相机偏置 dx=${netDx.toFixed(3)}, dy=${netDy.toFixed(3)}]`;
     }
 
     if (stats.mockMode && mockRef.current) {
@@ -927,6 +933,24 @@ function wrapToPi(rad: number): number {
                       max={8}
                       value={bridgeStep}
                       onChange={(e) => pushBridgeConfig(bridgeHz, Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="prop-row" title="电控已补偿的 base_link -> 底盘中心 X 偏置（+X 朝前，单位 m）">
+                    <span>Chassis Off X (m)</span>
+                    <input
+                      type="number"
+                      step={0.005}
+                      value={chassisOffX}
+                      onChange={(e) => setChassisOffX(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="prop-row" title="电控已补偿的 base_link -> 底盘中心 Y 偏置（+Y 朝左，单位 m）">
+                    <span>Chassis Off Y (m)</span>
+                    <input
+                      type="number"
+                      step={0.005}
+                      value={chassisOffY}
+                      onChange={(e) => setChassisOffY(Number(e.target.value))}
                     />
                   </div>
                 </div>
