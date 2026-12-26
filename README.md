@@ -29,3 +29,6 @@ ROBOT_ID=br DOMAIN=43 ~/rviz_web_bridge/start_bridge.sh
 - **`P`** / `2D Pose Estimate`：拖拽发布重定位初始位姿到 `/initialpose`
 - **`Clear Goal`**：立即停止保活并发布 `/mcu_bridge/clear`
 - **`Esc`**：退出打点/选框模式，返回 `Interact` 视角漫游
+
+## 联调问题排查记录
+历次真机联调遇到的问题、根因分析与解决方案详见 [`docs/DEBUG_LOG.md`](./docs/DEBUG_LOG.md)。
