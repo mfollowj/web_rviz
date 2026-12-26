@@ -250,6 +250,59 @@ export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
   },
 };
 
+export interface RobotCapabilities {
+  lidar: boolean;
+  odom: boolean;
+  prior_map: boolean;
+  grid_map: boolean;
+  path: boolean;
+  vision: boolean;
+  debug_image: boolean;
+  mcu_bridge: boolean;
+  nav2: boolean;
+  relocalization: boolean;
+}
+
+export const ALL_CAPABILITIES: RobotCapabilities = {
+  lidar: true,
+  odom: true,
+  prior_map: true,
+  grid_map: true,
+  path: true,
+  vision: true,
+  debug_image: true,
+  mcu_bridge: true,
+  nav2: true,
+  relocalization: true,
+};
+
+export const EMPTY_CAPABILITIES: RobotCapabilities = {
+  lidar: false,
+  odom: false,
+  prior_map: false,
+  grid_map: false,
+  path: false,
+  vision: false,
+  debug_image: false,
+  mcu_bridge: false,
+  nav2: false,
+  relocalization: false,
+};
+
+// Backwards-compatible fallback if connected to an older bridge that doesn't report capabilities
+export const LEGACY_FALLBACK_CAPABILITIES: RobotCapabilities = {
+  lidar: true,
+  odom: true,
+  prior_map: false,
+  grid_map: false,
+  path: true,
+  vision: false,
+  debug_image: false,
+  mcu_bridge: true,
+  nav2: true,
+  relocalization: true,
+};
+
 export interface BridgeStats {
   connected: boolean;
   mockMode: boolean;

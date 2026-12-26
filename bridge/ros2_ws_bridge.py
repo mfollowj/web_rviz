@@ -300,6 +300,8 @@ class Ros2WsBridgeNode(Node):
         self._last_sent: Dict[str, float] = {}
         self._last_lidar_rx: float = 0.0
         self._last_vision_rx: float = 0.0
+        self._last_debug_img_rx: float = 0.0
+        self._last_caps_snapshot: Optional[Dict[str, bool]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_clients: Set[SimpleWSClient] = set()
 
@@ -436,15 +438,66 @@ class Ros2WsBridgeNode(Node):
         for ws in dead:
             self._ws_clients.discard(ws)
 
-    def get_discovery_info(self) -> dict:
+    def get_capabilities(self) -> Dict[str, bool]:
+        """Auto-detect onboard robot capabilities from live ROS 2 DDS graph + recent data."""
         now = time.monotonic()
+        with self._cache_lock:
+            has_prior_cache = self._cache_prior_cloud is not None
+            has_map_cache = self._cache_map is not None
+            has_mcu_cache = self._cache_mcu_status is not None
+
+        def _pubs(topic: str) -> int:
+            try:
+                return int(self.count_publishers(topic))
+            except Exception:
+                return 0
+
+        def _subs(topic: str) -> int:
+            try:
+                return int(self.count_subscribers(topic))
+            except Exception:
+                return 0
+
+        lidar = (_pubs("/cloud_registered") > 0) or ((now - self._last_lidar_rx) < 5.0)
+        odom = (_pubs("/aft_mapped_to_init") > 0) or ((now - self._last_lidar_rx) < 5.0)
+        prior_map = (_pubs("/Laser_map") > 0) or has_prior_cache
+        grid_map = (_pubs("/map") > 0) or has_map_cache
+        path = _pubs("/path") > 0
+        vision = (_pubs("/vision/blocks_4d") > 0) or ((now - self._last_vision_rx) < 5.0)
+        debug_image = (_pubs("/vision/debug_image") > 0) or ((now - self._last_debug_img_rx) < 5.0)
+        # Note: this bridge itself subscribes to /mcu_bridge/target_pose (count >= 1),
+        # so an external mcu_bridge node means subscribers > 1 or status publisher exists.
+        mcu_bridge = (
+            (_subs("/mcu_bridge/target_pose") > 1)
+            or (_pubs("/mcu_bridge/status") > 0)
+            or has_mcu_cache
+        )
+        nav2 = (_subs("/goal_pose") > 0) or (_pubs("/plan") > 0) or (_pubs("/local_plan") > 0)
+        relocalization = _subs("/initialpose") > 0
+
+        return {
+            "lidar": lidar,
+            "odom": odom,
+            "prior_map": prior_map,
+            "grid_map": grid_map,
+            "path": path,
+            "vision": vision,
+            "debug_image": debug_image,
+            "mcu_bridge": mcu_bridge,
+            "nav2": nav2,
+            "relocalization": relocalization,
+        }
+
+    def get_discovery_info(self) -> dict:
+        caps = self.get_capabilities()
         return {
             "service": "rviz2_web_bridge",
             "robot_id": self.robot_id,
             "ros_domain_id": int(os.environ.get("ROS_DOMAIN_ID", "0")),
             "port": int(self.args.port),
-            "has_lidar": (now - self._last_lidar_rx) < 5.0,
-            "has_vision": (now - self._last_vision_rx) < 5.0,
+            "has_lidar": caps["lidar"],
+            "has_vision": caps["vision"],
+            "capabilities": caps,
             "clients": len(self._ws_clients),
         }
 
@@ -639,6 +692,7 @@ class Ros2WsBridgeNode(Node):
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
     def _on_debug_image(self, msg: Image) -> None:
+        self._last_debug_img_rx = time.monotonic()
         if cv2 is None or not self._ws_clients:
             return
         if not self._allow_rate("/vision/debug_image", 2.5):
@@ -719,8 +773,28 @@ class Ros2WsBridgeNode(Node):
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
     def _mcu_target_keepalive_loop(self) -> None:
+        tick = 0
         while rclpy.ok():
             time.sleep(0.1)
+            tick += 1
+            # Periodically broadcast capability changes (every 2.0s) so Web UI adapts live
+            if tick % 20 == 0 and self._ws_clients:
+                try:
+                    caps = self.get_capabilities()
+                    if caps != self._last_caps_snapshot:
+                        self._last_caps_snapshot = dict(caps)
+                        self._broadcast(
+                            json.dumps(
+                                {
+                                    "type": "capabilities",
+                                    "robot_id": self.robot_id,
+                                    "capabilities": caps,
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
+                except Exception:
+                    pass
             with self._cache_lock:
                 target = self._active_mcu_target
             if target is None:
@@ -860,12 +934,15 @@ class Ros2WsBridgeNode(Node):
         self._ws_clients.add(websocket)
         self.get_logger().info(f"[WS] Client connected: {peer} (total={len(self._ws_clients)})")
         try:
+            caps = self.get_capabilities()
+            self._last_caps_snapshot = dict(caps)
             hello = {
                 "type": "hello",
                 "robot_id": self.robot_id,
                 "ros_domain_id": int(os.environ.get("ROS_DOMAIN_ID", "0")),
                 "live_cloud_hz": self.live_cloud_hz,
                 "live_cloud_step": self.live_cloud_step,
+                "capabilities": caps,
             }
             await websocket.send(json.dumps(hello))
 

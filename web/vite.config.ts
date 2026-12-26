@@ -12,6 +12,7 @@ interface DiscoveredRobot {
   ros_domain_id: number;
   has_lidar: boolean;
   has_vision: boolean;
+  capabilities?: Record<string, boolean>;
 }
 
 function getCandidateSubnets(): string[] {
@@ -94,6 +95,7 @@ function fetchBridgeInfo(ip: string, port: number, timeoutMs = 600): Promise<Dis
                 ros_domain_id: Number(d.ros_domain_id ?? 0),
                 has_lidar: Boolean(d.has_lidar),
                 has_vision: Boolean(d.has_vision),
+                capabilities: d.capabilities && typeof d.capabilities === 'object' ? d.capabilities : undefined,
               });
               return;
             }

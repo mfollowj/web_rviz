@@ -15,10 +15,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  ALL_CAPABILITIES,
   BridgeStats,
   ColorTransformer,
   DEFAULT_DISPLAY_CONFIG,
   DisplayConfig,
+  EMPTY_CAPABILITIES,
+  LEGACY_FALLBACK_CAPABILITIES,
+  RobotCapabilities,
   ToolMode,
 } from './types';
 import { RvizViewport, RvizViewportHandle } from './RvizViewport';
@@ -86,6 +90,8 @@ export function App() {
     '/mcu_bridge/target_pose'
   );
   const [blockDistCm, setBlockDistCm] = useState<number>(100);
+  const [capabilities, setCapabilities] = useState<RobotCapabilities>(ALL_CAPABILITIES);
+  const bridgeReportsCapsRef = useRef<boolean>(false);
   const [frames, setFrames] = useState<string[]>(['odom', 'map', 'base_link']);
   const [bridgeHz, setBridgeHz] = useState(6);
   const [bridgeStep, setBridgeStep] = useState(2);
@@ -149,17 +155,65 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  const applyCapabilities = useCallback((raw: Partial<RobotCapabilities>) => {
+    const next: RobotCapabilities = {
+      lidar: Boolean(raw.lidar),
+      odom: Boolean(raw.odom),
+      prior_map: Boolean(raw.prior_map),
+      grid_map: Boolean(raw.grid_map),
+      path: Boolean(raw.path),
+      vision: Boolean(raw.vision),
+      debug_image: Boolean(raw.debug_image),
+      mcu_bridge: Boolean(raw.mcu_bridge),
+      nav2: Boolean(raw.nav2),
+      relocalization: Boolean(raw.relocalization),
+    };
+    setCapabilities(next);
+    // Keep goalTopic aligned with what the connected robot actually accepts
+    if (next.mcu_bridge && !next.nav2) {
+      setGoalTopic('/mcu_bridge/target_pose');
+    } else if (next.nav2 && !next.mcu_bridge) {
+      setGoalTopic('/goal_pose');
+    }
+    // Exit any tool mode whose required capability is absent on this robot
+    setToolMode((cur) => {
+      if (cur === 'select_block' && !(next.vision && (next.mcu_bridge || next.nav2))) return 'interact';
+      if (cur === 'pose_estimate' && !next.relocalization) return 'interact';
+      if (cur === 'nav_goal' && !(next.mcu_bridge || next.nav2)) return 'interact';
+      return cur;
+    });
+  }, []);
+
+  const inferLegacyCap = useCallback((patch: Partial<RobotCapabilities>) => {
+    if (bridgeReportsCapsRef.current) return;
+    setCapabilities((prev) => {
+      let changed = false;
+      for (const [k, v] of Object.entries(patch)) {
+        if (prev[k as keyof RobotCapabilities] !== v) {
+          changed = true;
+          break;
+        }
+      }
+      return changed ? { ...prev, ...patch } : prev;
+    });
+  }, []);
+
   const streamCallbacks: StreamCallbacks = {
     onPointCloud: (pkt) => {
       viewportRef.current?.pushPointCloud(pkt);
       if (pkt.topic === '/Laser_map') {
         hudRef.current.priorCloudCount = pkt.count;
+        inferLegacyCap({ prior_map: true });
       } else {
         hudRef.current.liveCloudCount = pkt.count;
+        inferLegacyCap({ lidar: true });
       }
       hudRef.current.dirty = true;
     },
-    onMap: (pkt) => viewportRef.current?.pushMap(pkt),
+    onMap: (pkt) => {
+      viewportRef.current?.pushMap(pkt);
+      inferLegacyCap({ grid_map: true });
+    },
     onOdom: (pkt) => {
       viewportRef.current?.pushOdom(pkt);
       const { x, y, z, qx, qy, qz, qw } = pkt.pose;
@@ -187,6 +241,7 @@ export function App() {
     onPose: (pkt) => viewportRef.current?.pushPose(pkt),
     onTF: (items) => viewportRef.current?.pushTF(items),
     onVisionBlocks: (pkt) => {
+      inferLegacyCap({ vision: true });
       const now = performance.now();
       const mem = blockMemRef.current;
       for (const blk of pkt.blocks) {
@@ -277,7 +332,10 @@ export function App() {
       });
       setStats((s) => ({ ...s, visionBlocks: fused }));
     },
-    onMcuStatus: (text) => setStats((s) => ({ ...s, mcuStatus: text })),
+    onMcuStatus: (text) => {
+      inferLegacyCap({ mcu_bridge: true });
+      setStats((s) => ({ ...s, mcuStatus: text }));
+    },
     onAck: (detail) => setStats((s) => ({ ...s, lastAck: detail })),
   };
 
@@ -293,6 +351,8 @@ export function App() {
     wsRef.current?.close();
     wsRef.current = null;
     stopMock();
+    bridgeReportsCapsRef.current = true;
+    setCapabilities(ALL_CAPABILITIES);
     const sim = new MockLivoSimulator({
       onPointCloud: (p) => cbRef.current.onPointCloud(p),
       onMap: (m) => cbRef.current.onMap(m),
@@ -329,6 +389,9 @@ export function App() {
     activeDirectGoalRef.current = null;
     viewportRef.current?.clearAll();
     setConnectedRobotId('');
+    bridgeReportsCapsRef.current = false;
+    setCapabilities(EMPTY_CAPABILITIES);
+    setToolMode('interact');
 
     try {
       const ws = new WebSocket(targetUrl);
@@ -411,6 +474,7 @@ export function App() {
               data,
             });
           } else if (meta.type === 'image') {
+            inferLegacyCap({ debug_image: true });
             const blob = new Blob([buf.slice(payloadOffset)], { type: 'image/jpeg' });
             const url = URL.createObjectURL(blob);
             if (debugImgUrlRef.current) URL.revokeObjectURL(debugImgUrlRef.current);
@@ -425,11 +489,24 @@ export function App() {
           switch (msg.type) {
             case 'hello':
               if (msg.robot_id) setConnectedRobotId(String(msg.robot_id));
+              if (msg.capabilities && typeof msg.capabilities === 'object') {
+                bridgeReportsCapsRef.current = true;
+                applyCapabilities(msg.capabilities);
+              } else {
+                bridgeReportsCapsRef.current = false;
+                setCapabilities(LEGACY_FALLBACK_CAPABILITIES);
+              }
               setStats((s) => ({
                 ...s,
                 rosDomainId: msg.ros_domain_id ?? s.rosDomainId,
                 lastAck: `已接入 [${msg.robot_id || 'robot'}] ROS_DOMAIN_ID=${msg.ros_domain_id}`,
               }));
+              break;
+            case 'capabilities':
+              if (msg.capabilities && typeof msg.capabilities === 'object') {
+                bridgeReportsCapsRef.current = true;
+                applyCapabilities(msg.capabilities);
+              }
               break;
             case 'odom':
               cbRef.current.onOdom(msg);
@@ -691,18 +768,30 @@ function wrapToPi(rad: number): number {
     sendCommand({ type: 'config', live_cloud_hz: hz, live_cloud_step: step });
   };
 
-  // Keyboard shortcuts matching RViz2 (g = 2D Nav Goal, p = 2D Pose Estimate, b = Select Block, Esc = Interact)
+  // Keyboard shortcuts matching RViz2 (gated by the connected robot's actual capabilities)
   useEffect(() => {
+    const canNav = capabilities.mcu_bridge || capabilities.nav2;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.key === 'g' || e.key === 'G') setToolMode('nav_goal');
-      else if (e.key === 'p' || e.key === 'P') setToolMode('pose_estimate');
-      else if (e.key === 'b' || e.key === 'B') setToolMode('select_block');
+      if ((e.key === 'g' || e.key === 'G') && canNav) setToolMode('nav_goal');
+      else if ((e.key === 'p' || e.key === 'P') && capabilities.relocalization) setToolMode('pose_estimate');
+      else if ((e.key === 'b' || e.key === 'B') && capabilities.vision && canNav) setToolMode('select_block');
       else if (e.key === 'Escape') setToolMode('interact');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [capabilities]);
+
+  const canNav = capabilities.mcu_bridge || capabilities.nav2;
+  const activeCapLabels: string[] = [];
+  if (capabilities.lidar) activeCapLabels.push('LiDAR');
+  if (capabilities.odom) activeCapLabels.push('Odom');
+  if (capabilities.mcu_bridge) activeCapLabels.push('MCU');
+  if (capabilities.nav2) activeCapLabels.push('Nav2');
+  if (capabilities.vision) activeCapLabels.push('Vision');
+  if (capabilities.grid_map) activeCapLabels.push('Map');
+  if (capabilities.prior_map) activeCapLabels.push('PriorMap');
+  if (capabilities.relocalization) activeCapLabels.push('Reloc');
 
   return (
     <div className="rviz-shell">
@@ -717,50 +806,60 @@ function wrapToPi(rad: number): number {
             <Compass size={14} />
             <span>Interact</span>
           </button>
-          <button
-            className={`rviz-btn ${toolMode === 'pose_estimate' ? 'active-green' : ''}`}
-            onClick={() => setToolMode('pose_estimate')}
-            title="发布 /initialpose 重定位初始位姿 (快捷键 P)"
-          >
-            <Crosshair size={14} />
-            <span>2D Pose Estimate</span>
-          </button>
-          <button
-            className={`rviz-btn ${toolMode === 'nav_goal' ? 'active-goal' : ''}`}
-            onClick={() => setToolMode('nav_goal')}
-            title={`在地图上拖拽发布目标点到 ${goalTopic} (快捷键 G)`}
-          >
-            <Navigation size={14} />
-            <span>2D Nav Goal</span>
-          </button>
-          <select
-            className="rviz-robot-select"
-            style={{ maxWidth: 130 }}
-            value={goalTopic}
-            onChange={(e) =>
-              setGoalTopic(e.target.value as '/mcu_bridge/target_pose' | '/goal_pose')
-            }
-            title="选择 2D Nav Goal 下发的目标话题：直发 MCU 或走 Nav2 规划"
-          >
-            <option value="/mcu_bridge/target_pose">直发MCU</option>
-            <option value="/goal_pose">Nav2规划</option>
-          </select>
-          <button
-            className={`rviz-btn ${toolMode === 'select_block' ? 'active-block' : ''}`}
-            onClick={() => setToolMode('select_block')}
-            title={`点击 3D 视口中的相机识别物块框，一键导航至正对其几何中心前方 ${blockDistCm}cm 处 (快捷键 B)`}
-          >
-            <Box size={14} />
-            <span>选框导航({blockDistCm}cm)</span>
-          </button>
-          <button
-            className="rviz-btn danger"
-            onClick={handleClearGoal}
-            title="发布 /mcu_bridge/clear 清除当前目标点"
-          >
-            <OctagonX size={14} />
-            <span>Clear Goal</span>
-          </button>
+          {capabilities.relocalization && (
+            <button
+              className={`rviz-btn ${toolMode === 'pose_estimate' ? 'active-green' : ''}`}
+              onClick={() => setToolMode('pose_estimate')}
+              title="发布 /initialpose 重定位初始位姿 (快捷键 P)"
+            >
+              <Crosshair size={14} />
+              <span>2D Pose Estimate</span>
+            </button>
+          )}
+          {canNav && (
+            <button
+              className={`rviz-btn ${toolMode === 'nav_goal' ? 'active-goal' : ''}`}
+              onClick={() => setToolMode('nav_goal')}
+              title={`在地图上拖拽发布目标点到 ${goalTopic} (快捷键 G)`}
+            >
+              <Navigation size={14} />
+              <span>2D Nav Goal</span>
+            </button>
+          )}
+          {capabilities.mcu_bridge && capabilities.nav2 && (
+            <select
+              className="rviz-robot-select"
+              style={{ maxWidth: 130 }}
+              value={goalTopic}
+              onChange={(e) =>
+                setGoalTopic(e.target.value as '/mcu_bridge/target_pose' | '/goal_pose')
+              }
+              title="选择 2D Nav Goal 下发的目标话题：直发 MCU 或走 Nav2 规划"
+            >
+              <option value="/mcu_bridge/target_pose">直发MCU</option>
+              <option value="/goal_pose">Nav2规划</option>
+            </select>
+          )}
+          {capabilities.vision && canNav && (
+            <button
+              className={`rviz-btn ${toolMode === 'select_block' ? 'active-block' : ''}`}
+              onClick={() => setToolMode('select_block')}
+              title={`点击 3D 视口中的相机识别物块框，一键导航至正对其几何中心前方 ${blockDistCm}cm 处 (快捷键 B)`}
+            >
+              <Box size={14} />
+              <span>选框导航({blockDistCm}cm)</span>
+            </button>
+          )}
+          {capabilities.mcu_bridge && (
+            <button
+              className="rviz-btn danger"
+              onClick={handleClearGoal}
+              title="发布 /mcu_bridge/clear 清除当前目标点"
+            >
+              <OctagonX size={14} />
+              <span>Clear Goal</span>
+            </button>
+          )}
         </div>
 
         <div className="rviz-sep" />
@@ -782,14 +881,16 @@ function wrapToPi(rad: number): number {
             <RotateCcw size={14} />
             <span>Reset</span>
           </button>
-          <button
-            className="rviz-btn"
-            onClick={() => viewportRef.current?.clearLiveCloud()}
-            title="清空累积的实时点云"
-          >
-            <Trash2 size={14} />
-            <span>Clear Cloud</span>
-          </button>
+          {capabilities.lidar && (
+            <button
+              className="rviz-btn"
+              onClick={() => viewportRef.current?.clearLiveCloud()}
+              title="清空累积的实时点云"
+            >
+              <Trash2 size={14} />
+              <span>Clear Cloud</span>
+            </button>
+          )}
         </div>
 
         <div className="rviz-spacer" />
@@ -861,7 +962,12 @@ function wrapToPi(rad: number): number {
       {/* Main Split Area: Left Displays Panel + Center 3D Viewport */}
       <div className="rviz-body">
         <aside className="rviz-sidebar">
-          <div className="rviz-panel-title">Displays</div>
+          <div className="rviz-panel-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Displays</span>
+            <span style={{ fontSize: 10, color: '#9ca3af', fontWeight: 400 }} title="当前车机在线模块（按实际运行话题动态显示）">
+              {activeCapLabels.length > 0 ? activeCapLabels.join(' · ') : '等待车机能力...'}
+            </span>
+          </div>
           <div className="rviz-tree">
             {/* Global Options */}
             <div className="tree-section">
@@ -892,26 +998,30 @@ function wrapToPi(rad: number): number {
                       onChange={(e) => setConfig({ ...config, backgroundColor: e.target.value })}
                     />
                   </div>
-                  <div className="prop-row">
-                    <span>Bridge Cloud Hz</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={bridgeHz}
-                      onChange={(e) => pushBridgeConfig(Number(e.target.value), bridgeStep)}
-                    />
-                  </div>
-                  <div className="prop-row">
-                    <span>Bridge Downsample</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={8}
-                      value={bridgeStep}
-                      onChange={(e) => pushBridgeConfig(bridgeHz, Number(e.target.value))}
-                    />
-                  </div>
+                  {capabilities.lidar && (
+                    <>
+                      <div className="prop-row">
+                        <span>Bridge Cloud Hz</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={bridgeHz}
+                          onChange={(e) => pushBridgeConfig(Number(e.target.value), bridgeStep)}
+                        />
+                      </div>
+                      <div className="prop-row">
+                        <span>Bridge Downsample</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={8}
+                          value={bridgeStep}
+                          onChange={(e) => pushBridgeConfig(bridgeHz, Number(e.target.value))}
+                        />
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -994,327 +1104,351 @@ function wrapToPi(rad: number): number {
             </div>
 
             {/* Map (/map) */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <button className="expand-btn" onClick={() => toggleExpand('map')}>
-                  {expanded.map ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                </button>
-                <span className="tree-label">Map</span>
-                <span className="topic-tag">/map</span>
-                <input
-                  type="checkbox"
-                  checked={config.map.enabled}
-                  onChange={(e) =>
-                    setConfig({ ...config, map: { ...config.map, enabled: e.target.checked } })
-                  }
-                />
-              </div>
-              {expanded.map && (
-                <div className="tree-children">
-                  <div className="prop-row">
-                    <span>Alpha</span>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={1}
-                      step={0.05}
-                      value={config.map.alpha}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          map: { ...config.map, alpha: Number(e.target.value) },
-                        })
-                      }
-                    />
-                  </div>
+            {capabilities.grid_map && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <button className="expand-btn" onClick={() => toggleExpand('map')}>
+                    {expanded.map ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                  <span className="tree-label">Map</span>
+                  <span className="topic-tag">/map</span>
+                  <input
+                    type="checkbox"
+                    checked={config.map.enabled}
+                    onChange={(e) =>
+                      setConfig({ ...config, map: { ...config.map, enabled: e.target.checked } })
+                    }
+                  />
                 </div>
-              )}
-            </div>
+                {expanded.map && (
+                  <div className="tree-children">
+                    <div className="prop-row">
+                      <span>Alpha</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={config.map.alpha}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            map: { ...config.map, alpha: Number(e.target.value) },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* PriorMapCloud (/Laser_map) */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <button className="expand-btn" onClick={() => toggleExpand('priorCloud')}>
-                  {expanded.priorCloud ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                </button>
-                <span className="tree-label">PriorMapCloud</span>
-                <span className="topic-tag">/Laser_map</span>
-                <input
-                  type="checkbox"
-                  checked={config.priorCloud.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      priorCloud: { ...config.priorCloud, enabled: e.target.checked },
-                    })
-                  }
-                />
-              </div>
-              {expanded.priorCloud && (
-                <div className="tree-children">
-                  <div className="prop-row">
-                    <span>Size (m)</span>
-                    <input
-                      type="number"
-                      step={0.01}
-                      min={0.01}
-                      max={0.3}
-                      value={config.priorCloud.size}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          priorCloud: { ...config.priorCloud, size: Number(e.target.value) || 0.04 },
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="prop-row">
-                    <span>Color Transformer</span>
-                    <select
-                      value={config.priorCloud.colorMode}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          priorCloud: {
-                            ...config.priorCloud,
-                            colorMode: e.target.value as ColorTransformer,
-                          },
-                        })
-                      }
-                    >
-                      <option value="AxisColorZ">AxisColor (Z)</option>
-                      <option value="Intensity">Intensity</option>
-                      <option value="FlatColor">FlatColor</option>
-                    </select>
-                  </div>
+            {capabilities.prior_map && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <button className="expand-btn" onClick={() => toggleExpand('priorCloud')}>
+                    {expanded.priorCloud ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                  <span className="tree-label">PriorMapCloud</span>
+                  <span className="topic-tag">/Laser_map</span>
+                  <input
+                    type="checkbox"
+                    checked={config.priorCloud.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        priorCloud: { ...config.priorCloud, enabled: e.target.checked },
+                      })
+                    }
+                  />
                 </div>
-              )}
-            </div>
+                {expanded.priorCloud && (
+                  <div className="tree-children">
+                    <div className="prop-row">
+                      <span>Size (m)</span>
+                      <input
+                        type="number"
+                        step={0.01}
+                        min={0.01}
+                        max={0.3}
+                        value={config.priorCloud.size}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            priorCloud: { ...config.priorCloud, size: Number(e.target.value) || 0.04 },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span>Color Transformer</span>
+                      <select
+                        value={config.priorCloud.colorMode}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            priorCloud: {
+                              ...config.priorCloud,
+                              colorMode: e.target.value as ColorTransformer,
+                            },
+                          })
+                        }
+                      >
+                        <option value="AxisColorZ">AxisColor (Z)</option>
+                        <option value="Intensity">Intensity</option>
+                        <option value="FlatColor">FlatColor</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* LiveCloud (/cloud_registered) */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <button className="expand-btn" onClick={() => toggleExpand('liveCloud')}>
-                  {expanded.liveCloud ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                </button>
-                <span className="tree-label">LiveCloud</span>
-                <span className="topic-tag">/cloud_registered</span>
-                <input
-                  type="checkbox"
-                  checked={config.liveCloud.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      liveCloud: { ...config.liveCloud, enabled: e.target.checked },
-                    })
-                  }
-                />
-              </div>
-              {expanded.liveCloud && (
-                <div className="tree-children">
-                  <div className="prop-row">
-                    <span>Size (m)</span>
-                    <input
-                      type="number"
-                      step={0.01}
-                      min={0.01}
-                      max={0.3}
-                      value={config.liveCloud.size}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          liveCloud: { ...config.liveCloud, size: Number(e.target.value) || 0.05 },
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="prop-row">
-                    <span>Decay Time (s)</span>
-                    <input
-                      type="number"
-                      step={1}
-                      min={0}
-                      max={60}
-                      value={config.liveCloud.decaySec}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          liveCloud: { ...config.liveCloud, decaySec: Number(e.target.value) },
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="prop-row">
-                    <span>Color Transformer</span>
-                    <select
-                      value={config.liveCloud.colorMode}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          liveCloud: {
-                            ...config.liveCloud,
-                            colorMode: e.target.value as ColorTransformer,
-                          },
-                        })
-                      }
-                    >
-                      <option value="Intensity">Intensity</option>
-                      <option value="AxisColorZ">AxisColor (Z)</option>
-                      <option value="FlatColor">FlatColor</option>
-                    </select>
-                  </div>
+            {capabilities.lidar && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <button className="expand-btn" onClick={() => toggleExpand('liveCloud')}>
+                    {expanded.liveCloud ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                  <span className="tree-label">LiveCloud</span>
+                  <span className="topic-tag">/cloud_registered</span>
+                  <input
+                    type="checkbox"
+                    checked={config.liveCloud.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        liveCloud: { ...config.liveCloud, enabled: e.target.checked },
+                      })
+                    }
+                  />
                 </div>
-              )}
-            </div>
+                {expanded.liveCloud && (
+                  <div className="tree-children">
+                    <div className="prop-row">
+                      <span>Size (m)</span>
+                      <input
+                        type="number"
+                        step={0.01}
+                        min={0.01}
+                        max={0.3}
+                        value={config.liveCloud.size}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            liveCloud: { ...config.liveCloud, size: Number(e.target.value) || 0.05 },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span>Decay Time (s)</span>
+                      <input
+                        type="number"
+                        step={1}
+                        min={0}
+                        max={60}
+                        value={config.liveCloud.decaySec}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            liveCloud: { ...config.liveCloud, decaySec: Number(e.target.value) },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span>Color Transformer</span>
+                      <select
+                        value={config.liveCloud.colorMode}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            liveCloud: {
+                              ...config.liveCloud,
+                              colorMode: e.target.value as ColorTransformer,
+                            },
+                          })
+                        }
+                      >
+                        <option value="Intensity">Intensity</option>
+                        <option value="AxisColorZ">AxisColor (Z)</option>
+                        <option value="FlatColor">FlatColor</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Odometry */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: config.odom.color }} />
-                <span className="tree-label">Odometry</span>
-                <span className="topic-tag">/aft_mapped_to_init</span>
-                <input
-                  type="checkbox"
-                  checked={config.odom.enabled}
-                  onChange={(e) =>
-                    setConfig({ ...config, odom: { ...config.odom, enabled: e.target.checked } })
-                  }
-                />
+            {capabilities.odom && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.odom.color }} />
+                  <span className="tree-label">Odometry</span>
+                  <span className="topic-tag">/aft_mapped_to_init</span>
+                  <input
+                    type="checkbox"
+                    checked={config.odom.enabled}
+                    onChange={(e) =>
+                      setConfig({ ...config, odom: { ...config.odom, enabled: e.target.checked } })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Path */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: config.path.color }} />
-                <span className="tree-label">Path</span>
-                <span className="topic-tag">/path</span>
-                <input
-                  type="checkbox"
-                  checked={config.path.enabled}
-                  onChange={(e) =>
-                    setConfig({ ...config, path: { ...config.path, enabled: e.target.checked } })
-                  }
-                />
+            {capabilities.path && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.path.color }} />
+                  <span className="tree-label">Path</span>
+                  <span className="topic-tag">/path</span>
+                  <input
+                    type="checkbox"
+                    checked={config.path.enabled}
+                    onChange={(e) =>
+                      setConfig({ ...config, path: { ...config.path, enabled: e.target.checked } })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* GlobalPlan */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: config.globalPlan.color }} />
-                <span className="tree-label">GlobalPlan</span>
-                <span className="topic-tag">/plan</span>
-                <input
-                  type="checkbox"
-                  checked={config.globalPlan.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      globalPlan: { ...config.globalPlan, enabled: e.target.checked },
-                    })
-                  }
-                />
+            {canNav && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.globalPlan.color }} />
+                  <span className="tree-label">GlobalPlan</span>
+                  <span className="topic-tag">/plan</span>
+                  <input
+                    type="checkbox"
+                    checked={config.globalPlan.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        globalPlan: { ...config.globalPlan, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* TargetPose */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: config.targetPose.color }} />
-                <span className="tree-label">TargetPose</span>
-                <span className="topic-tag">/mcu_bridge/target_pose</span>
-                <input
-                  type="checkbox"
-                  checked={config.targetPose.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      targetPose: { ...config.targetPose, enabled: e.target.checked },
-                    })
-                  }
-                />
+            {capabilities.mcu_bridge && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.targetPose.color }} />
+                  <span className="tree-label">TargetPose</span>
+                  <span className="topic-tag">/mcu_bridge/target_pose</span>
+                  <input
+                    type="checkbox"
+                    checked={config.targetPose.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        targetPose: { ...config.targetPose, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* RobotFootprint 0.6m */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: config.footprint.color }} />
-                <span className="tree-label">RobotFootprint (0.6m)</span>
-                <span className="topic-tag">base_link</span>
-                <input
-                  type="checkbox"
-                  checked={config.footprint.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      footprint: { ...config.footprint, enabled: e.target.checked },
-                    })
-                  }
-                />
+            {capabilities.odom && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.footprint.color }} />
+                  <span className="tree-label">RobotFootprint (0.6m)</span>
+                  <span className="topic-tag">base_link</span>
+                  <input
+                    type="checkbox"
+                    checked={config.footprint.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        footprint: { ...config.footprint, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* VisionBlocks (/vision/blocks_4d) */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: '#26d1ff' }} />
-                <span className="tree-label">VisionBlocks ({stats.visionBlocks.length})</span>
-                <span className="topic-tag">/vision/blocks_4d</span>
-                <input
-                  type="checkbox"
-                  checked={config.visionBlocks.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      visionBlocks: { ...config.visionBlocks, enabled: e.target.checked },
-                    })
-                  }
-                />
+            {capabilities.vision && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: '#26d1ff' }} />
+                  <span className="tree-label">VisionBlocks ({stats.visionBlocks.length})</span>
+                  <span className="topic-tag">/vision/blocks_4d</span>
+                  <input
+                    type="checkbox"
+                    checked={config.visionBlocks.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        visionBlocks: { ...config.visionBlocks, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             {/* VisionImage (/vision/debug_image) */}
-            <div className="tree-section">
-              <div className="tree-row">
-                <span className="swatch" style={{ background: '#ff8526' }} />
-                <span className="tree-label">VisionDebugImage</span>
-                <span className="topic-tag">/vision/debug_image</span>
-                <input
-                  type="checkbox"
-                  checked={config.visionImage.enabled}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      visionImage: { ...config.visionImage, enabled: e.target.checked },
-                    })
-                  }
-                />
+            {capabilities.debug_image && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: '#ff8526' }} />
+                  <span className="tree-label">VisionDebugImage</span>
+                  <span className="topic-tag">/vision/debug_image</span>
+                  <input
+                    type="checkbox"
+                    checked={config.visionImage.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        visionImage: { ...config.visionImage, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Compact Telemetry Footer inside Displays panel */}
           <div className="rviz-telemetry">
-            <div className="tele-title">Robot Pose ({config.fixedFrame})</div>
-            {stats.odomPose ? (
-              <div className="tele-grid">
-                <div>X: {stats.odomPose.x.toFixed(2)} m</div>
-                <div>Y: {stats.odomPose.y.toFixed(2)} m</div>
-                <div>Z: {stats.odomPose.z.toFixed(2)} m</div>
-                <div>Yaw: {stats.odomPose.yawDeg.toFixed(1)}°</div>
-              </div>
-            ) : (
-              <div className="tele-empty">等待 /aft_mapped_to_init ...</div>
+            {capabilities.odom && (
+              <>
+                <div className="tele-title">Robot Pose ({config.fixedFrame})</div>
+                {stats.odomPose ? (
+                  <div className="tele-grid">
+                    <div>X: {stats.odomPose.x.toFixed(2)} m</div>
+                    <div>Y: {stats.odomPose.y.toFixed(2)} m</div>
+                    <div>Z: {stats.odomPose.z.toFixed(2)} m</div>
+                    <div>Yaw: {stats.odomPose.yawDeg.toFixed(1)}°</div>
+                  </div>
+                ) : (
+                  <div className="tele-empty">等待 /aft_mapped_to_init ...</div>
+                )}
+              </>
             )}
-            {stats.mcuStatus && (
+            {capabilities.mcu_bridge && stats.mcuStatus && (
               <div className="tele-mcu" title={stats.mcuStatus}>
                 <div className="tele-title" style={{ marginTop: 6 }}>MCU Bridge (16B)</div>
                 <div className="tele-mcu-text">{stats.mcuStatus}</div>
               </div>
             )}
-            {stats.visionBlocks.length > 0 && (
+            {capabilities.vision && stats.visionBlocks.length > 0 && (
               <div className="tele-blocks">
                 <div className="tele-blocks-head">
                   <span className="tele-title" style={{ marginBottom: 0 }}>
@@ -1359,7 +1493,7 @@ function wrapToPi(rad: number): number {
                         {b.samples ? `[${b.samples}]` : ''} ({b.pose_4d?.x_m?.toFixed(2) ?? '-'},{' '}
                         {b.pose_4d?.y_m?.toFixed(2) ?? '-'})
                       </span>
-                      {hasPos && (
+                      {hasPos && canNav && (
                         <button
                           className="tele-nav-btn"
                           onClick={() =>
@@ -1411,7 +1545,7 @@ function wrapToPi(rad: number): number {
                   : `[${connectedRobotId || activeRobot.label}] 2D Pose Estimate (${config.fixedFrame})：按住左键拖拽设置初始位姿到 /initialpose (Esc 取消)`}
             </div>
           )}
-          {config.visionImage.enabled && debugImgUrl && (
+          {capabilities.debug_image && config.visionImage.enabled && debugImgUrl && (
             <div className="rviz-pip-image">
               <div
                 className="rviz-pip-header"
@@ -1447,8 +1581,8 @@ function wrapToPi(rad: number): number {
             </span>
           )}
           <span>Domain: {stats.rosDomainId ?? '-'}</span>
-          <span>Live: {stats.liveCloudCount} pts</span>
-          <span>Prior: {stats.priorCloudCount} pts</span>
+          {capabilities.lidar && <span>Live: {stats.liveCloudCount} pts</span>}
+          {capabilities.prior_map && <span>Prior: {stats.priorCloudCount} pts</span>}
           <span>{stats.fps} FPS</span>
         </div>
       </footer>
