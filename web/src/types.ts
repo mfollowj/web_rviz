@@ -1,6 +1,6 @@
 export type ToolMode = 'interact' | 'nav_goal' | 'pose_estimate' | 'select_block';
 
-export type ColorTransformer = 'Intensity' | 'AxisColorZ' | 'FlatColor';
+export type ColorTransformer = 'RGB8' | 'Intensity' | 'AxisColorZ' | 'FlatColor';
 
 export interface Pose3D {
   x: number;
@@ -30,7 +30,8 @@ export interface PointCloudPacket {
   stamp: number;
   count: number;
   stride: number;
-  data: Float32Array; // [x, y, z, intensity, ...]
+  hasRgb?: boolean;
+  data: Float32Array; // [x, y, z, intensity_or_packed_rgb, ...]
 }
 
 export interface MapPacket {
@@ -169,6 +170,16 @@ export interface DisplayConfig {
     enabled: boolean;
     topic: string;
   };
+  livoRgbImage: {
+    enabled: boolean;
+    topic: string;
+  };
+  visualSubMap: {
+    enabled: boolean;
+    topic: string;
+    size: number;
+    color: string;
+  };
 }
 
 export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
@@ -248,6 +259,16 @@ export const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
     enabled: true,
     topic: '/vision/debug_image',
   },
+  livoRgbImage: {
+    enabled: true,
+    topic: '/rgb_img',
+  },
+  visualSubMap: {
+    enabled: true,
+    topic: '/cloud_visual_sub_map_before',
+    size: 0.08,
+    color: '#ffeb3b',
+  },
 };
 
 export interface RobotCapabilities {
@@ -258,6 +279,9 @@ export interface RobotCapabilities {
   path: boolean;
   vision: boolean;
   debug_image: boolean;
+  livo_rgb_img: boolean;
+  livo_visual_submap: boolean;
+  rgb_cloud: boolean;
   mcu_bridge: boolean;
   nav2: boolean;
   relocalization: boolean;
@@ -271,6 +295,9 @@ export const ALL_CAPABILITIES: RobotCapabilities = {
   path: true,
   vision: true,
   debug_image: true,
+  livo_rgb_img: false,
+  livo_visual_submap: false,
+  rgb_cloud: false,
   mcu_bridge: true,
   nav2: true,
   relocalization: true,
@@ -284,6 +311,9 @@ export const EMPTY_CAPABILITIES: RobotCapabilities = {
   path: false,
   vision: false,
   debug_image: false,
+  livo_rgb_img: false,
+  livo_visual_submap: false,
+  rgb_cloud: false,
   mcu_bridge: false,
   nav2: false,
   relocalization: false,
@@ -298,6 +328,9 @@ export const LEGACY_FALLBACK_CAPABILITIES: RobotCapabilities = {
   path: true,
   vision: false,
   debug_image: false,
+  livo_rgb_img: false,
+  livo_visual_submap: false,
+  rgb_cloud: false,
   mcu_bridge: true,
   nav2: true,
   relocalization: true,

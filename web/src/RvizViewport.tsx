@@ -151,6 +151,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
     const ringHeadRef = useRef<number>(0);
     const ringCountRef = useRef<number>(0);
     const lastPriorPktRef = useRef<PointCloudPacket | null>(null);
+    const lastVisualSubMapPktRef = useRef<PointCloudPacket | null>(null);
     const lastMapPktRef = useRef<MapPacket | null>(null);
 
     // Three.js mutable handles
@@ -163,6 +164,7 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
 
     const livePointsRef = useRef<THREE.Points | null>(null);
     const priorPointsRef = useRef<THREE.Points | null>(null);
+    const visualSubMapPointsRef = useRef<THREE.Points | null>(null);
     const mapMeshRef = useRef<THREE.Mesh | null>(null);
 
     const odomArrowRef = useRef<THREE.Group | null>(null);
@@ -212,12 +214,17 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         posArr[o3 + 1] = vec.y;
         posArr[o3 + 2] = vec.z;
 
-        if (mode === 'FlatColor') {
+        if (mode === 'RGB8' && pkt.hasRgb) {
+          const rgbInt = Math.round(d[base + 3]);
+          colArr[o3] = ((rgbInt >> 16) & 255) / 255;
+          colArr[o3 + 1] = ((rgbInt >> 8) & 255) / 255;
+          colArr[o3 + 2] = (rgbInt & 255) / 255;
+        } else if (mode === 'FlatColor') {
           colArr[o3] = flat[0];
           colArr[o3 + 1] = flat[1];
           colArr[o3 + 2] = flat[2];
         } else {
-          const val = mode === 'AxisColorZ' ? vec.z : d[base + 3];
+          const val = mode === 'AxisColorZ' || mode === 'RGB8' ? vec.z : d[base + 3];
           rvizRainbow((val - minV) / span, rgb);
           colArr[o3] = rgb[0];
           colArr[o3 + 1] = rgb[1];
@@ -282,6 +289,37 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
           colArr[i * 3 + 1] = rgb[1];
           colArr[i * 3 + 2] = rgb[2];
         }
+      }
+
+      const geo = ptsObj.geometry;
+      geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+      geo.setDrawRange(0, pkt.count);
+      geo.computeBoundingSphere();
+    };
+
+    const rebuildVisualSubMap = () => {
+      const ptsObj = visualSubMapPointsRef.current;
+      const pkt = lastVisualSubMapPktRef.current;
+      if (!ptsObj || !pkt) return;
+      const cfg = configRef.current;
+      const mat = tfTreeRef.current.lookup(cfg.fixedFrame, pkt.frame_id);
+
+      const posArr = new Float32Array(pkt.count * 3);
+      const colArr = new Float32Array(pkt.count * 3);
+      const flat = hexToRgb01(cfg.visualSubMap.color);
+      const vec = new THREE.Vector3();
+
+      for (let i = 0; i < pkt.count; i++) {
+        const base = i * 4;
+        vec.set(pkt.data[base], pkt.data[base + 1], pkt.data[base + 2]);
+        if (mat) vec.applyMatrix4(mat);
+        posArr[i * 3] = vec.x;
+        posArr[i * 3 + 1] = vec.y;
+        posArr[i * 3 + 2] = vec.z;
+        colArr[i * 3] = flat[0];
+        colArr[i * 3 + 1] = flat[1];
+        colArr[i * 3 + 2] = flat[2];
       }
 
       const geo = ptsObj.geometry;
@@ -528,6 +566,9 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         if (pkt.topic === configRef.current.priorCloud.topic) {
           lastPriorPktRef.current = pkt;
           rebuildPriorCloud();
+        } else if (pkt.topic === configRef.current.visualSubMap.topic) {
+          lastVisualSubMapPktRef.current = pkt;
+          rebuildVisualSubMap();
         } else {
           appendLiveCloudToRing(pkt);
         }
@@ -570,6 +611,10 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
         lastPriorPktRef.current = null;
         if (priorPointsRef.current) {
           priorPointsRef.current.geometry.setDrawRange(0, 0);
+        }
+        lastVisualSubMapPktRef.current = null;
+        if (visualSubMapPointsRef.current) {
+          visualSubMapPointsRef.current.geometry.setDrawRange(0, 0);
         }
         lastMapPktRef.current = null;
         if (mapMeshRef.current && sceneRef.current) {
@@ -713,6 +758,18 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       livePts.frustumCulled = false;
       scene.add(livePts);
       livePointsRef.current = livePts;
+
+      // FAST-LIVO2 Visual SubMap Points (/cloud_visual_sub_map_before)
+      const visSubGeo = new THREE.BufferGeometry();
+      const visSubMat = new THREE.PointsMaterial({
+        size: configRef.current.visualSubMap.size,
+        vertexColors: true,
+        sizeAttenuation: true,
+      });
+      const visSubPts = new THREE.Points(visSubGeo, visSubMat);
+      visSubPts.frustumCulled = false;
+      scene.add(visSubPts);
+      visualSubMapPointsRef.current = visSubPts;
 
       // Odometry arrow
       const odomArrow = makePoseArrow(
@@ -929,6 +986,12 @@ export const RvizViewport = forwardRef<RvizViewportHandle, Props>(
       if (livePointsRef.current) {
         livePointsRef.current.visible = config.liveCloud.enabled;
         (livePointsRef.current.material as THREE.PointsMaterial).size = config.liveCloud.size;
+      }
+      if (visualSubMapPointsRef.current) {
+        visualSubMapPointsRef.current.visible = config.visualSubMap.enabled;
+        (visualSubMapPointsRef.current.material as THREE.PointsMaterial).size =
+          config.visualSubMap.size;
+        rebuildVisualSubMap();
       }
       if (mapMeshRef.current) {
         rebuildMapMesh();

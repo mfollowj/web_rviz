@@ -64,15 +64,15 @@ def pack_binary_frame(meta: dict, payload: bytes) -> bytes:
 
 def parse_pointcloud2_xyzi(
     msg: PointCloud2, step: int = 1, max_points: int = 0
-) -> Tuple[np.ndarray, int]:
-    """Fast zero-loop PointCloud2 -> contiguous float32 (N, 4) [x, y, z, intensity]."""
+) -> Tuple[np.ndarray, int, bool]:
+    """Fast zero-loop PointCloud2 -> contiguous float32 (N, 4) [x, y, z, intensity_or_packed_rgb]."""
     total = msg.width * msg.height
     if total == 0 or msg.point_step == 0 or not msg.data:
-        return np.empty((0, 4), dtype=np.float32), 0
+        return np.empty((0, 4), dtype=np.float32), 0, False
 
     fields = {f.name: f for f in msg.fields}
     if not ("x" in fields and "y" in fields and "z" in fields):
-        return np.empty((0, 4), dtype=np.float32), 0
+        return np.empty((0, 4), dtype=np.float32), 0, False
 
     endian = ">" if msg.is_bigendian else "<"
     names = ["x", "y", "z"]
@@ -83,8 +83,15 @@ def parse_pointcloud2_xyzi(
     ]
     offsets = [fields["x"].offset, fields["y"].offset, fields["z"].offset]
 
-    has_intensity = "intensity" in fields
-    if has_intensity:
+    rgb_field = "rgb" if "rgb" in fields else ("rgba" if "rgba" in fields else None)
+    has_rgb = rgb_field is not None
+    has_intensity = (not has_rgb) and ("intensity" in fields)
+    if has_rgb:
+        # PCL packs RGB as 4 bytes (0x00RRGGBB in little-endian uint32); read raw uint32 bits
+        names.append("rgb_u32")
+        formats.append(np.dtype(f"{endian}u4"))
+        offsets.append(fields[rgb_field].offset)
+    elif has_intensity:
         names.append("intensity")
         formats.append(
             np.dtype(POINTFIELD_TO_NP[fields["intensity"].datatype]).newbyteorder(
@@ -119,25 +126,28 @@ def parse_pointcloud2_xyzi(
         x = x[valid]
         y = y[valid]
         z = z[valid]
-        intensity = (
-            arr["intensity"][valid].astype(np.float32, copy=False)
-            if has_intensity
-            else np.zeros_like(x)
-        )
+        if has_rgb:
+            # 24-bit integer 0..16777215 is 100% lossless exact in IEEE-754 float32
+            c4 = (arr["rgb_u32"][valid] & np.uint32(0x00FFFFFF)).astype(np.float32)
+        elif has_intensity:
+            c4 = arr["intensity"][valid].astype(np.float32, copy=False)
+        else:
+            c4 = np.zeros_like(x)
     else:
-        intensity = (
-            arr["intensity"].astype(np.float32, copy=False)
-            if has_intensity
-            else np.zeros_like(x)
-        )
+        if has_rgb:
+            c4 = (arr["rgb_u32"] & np.uint32(0x00FFFFFF)).astype(np.float32)
+        elif has_intensity:
+            c4 = arr["intensity"].astype(np.float32, copy=False)
+        else:
+            c4 = np.zeros_like(x)
 
     n = x.shape[0]
     out = np.empty((n, 4), dtype=np.float32)
     out[:, 0] = x
     out[:, 1] = y
     out[:, 2] = z
-    out[:, 3] = intensity
-    return out, n
+    out[:, 3] = c4
+    return out, n, has_rgb
 
 
 def yaw_to_quat(yaw: float) -> Tuple[float, float, float, float]:
@@ -301,6 +311,9 @@ class Ros2WsBridgeNode(Node):
         self._last_lidar_rx: float = 0.0
         self._last_vision_rx: float = 0.0
         self._last_debug_img_rx: float = 0.0
+        self._last_livo_img_rx: float = 0.0
+        self._last_visual_submap_rx: float = 0.0
+        self._last_rgb_cloud_rx: float = 0.0
         self._last_caps_snapshot: Optional[Dict[str, bool]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_clients: Set[SimpleWSClient] = set()
@@ -378,6 +391,16 @@ class Ros2WsBridgeNode(Node):
         )
         self.create_subscription(
             Image, "/vision/debug_image", self._on_debug_image, qos_best_effort
+        )
+        # FAST-LIVO2 visual-inertial outputs (active when img_en == 1)
+        self.create_subscription(
+            Image, "/rgb_img", self._on_livo_rgb_image, qos_sensor
+        )
+        self.create_subscription(
+            PointCloud2,
+            "/cloud_visual_sub_map_before",
+            self._on_visual_submap,
+            qos_sensor,
         )
         # Remove duplicate /tf subscription (Reliable matches both BestEffort/Reliable publishers or keep 1)
         self.create_subscription(TFMessage, "/tf", self._on_tf, qos_sensor)
@@ -474,6 +497,11 @@ class Ros2WsBridgeNode(Node):
         )
         nav2 = (_subs("/goal_pose") > 0) or (_pubs("/plan") > 0) or (_pubs("/local_plan") > 0)
         relocalization = _subs("/initialpose") > 0
+        # FAST-LIVO2 always advertises /rgb_img & /cloud_visual_sub_map_before even when img_en=0,
+        # so detect active VIO outputs by actual recent frames rather than publisher count.
+        livo_rgb_img = (now - self._last_livo_img_rx) < 5.0
+        livo_visual_submap = (now - self._last_visual_submap_rx) < 5.0
+        rgb_cloud = (now - self._last_rgb_cloud_rx) < 5.0
 
         return {
             "lidar": lidar,
@@ -483,6 +511,9 @@ class Ros2WsBridgeNode(Node):
             "path": path,
             "vision": vision,
             "debug_image": debug_image,
+            "livo_rgb_img": livo_rgb_img,
+            "livo_visual_submap": livo_visual_submap,
+            "rgb_cloud": rgb_cloud,
             "mcu_bridge": mcu_bridge,
             "nav2": nav2,
             "relocalization": relocalization,
@@ -504,7 +535,10 @@ class Ros2WsBridgeNode(Node):
     # ---------------- ROS Callbacks ----------------
 
     def _on_live_cloud(self, msg: PointCloud2) -> None:
-        self._last_lidar_rx = time.monotonic()
+        now = time.monotonic()
+        self._last_lidar_rx = now
+        if any(f.name in ("rgb", "rgba") for f in msg.fields):
+            self._last_rgb_cloud_rx = now
         if not self._ws_clients:
             return
         if not self._allow_rate("/cloud_registered", self.live_cloud_hz):
@@ -512,7 +546,9 @@ class Ros2WsBridgeNode(Node):
         # Skip parsing entirely if every client is still draining a previous heavy frame
         if all(ws.heavy_in_flight for ws in list(self._ws_clients)):
             return
-        pts, count = parse_pointcloud2_xyzi(msg, step=self.live_cloud_step, max_points=12000)
+        pts, count, has_rgb = parse_pointcloud2_xyzi(
+            msg, step=self.live_cloud_step, max_points=12000
+        )
         if count == 0:
             return
         meta = {
@@ -523,13 +559,37 @@ class Ros2WsBridgeNode(Node):
             "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             "count": count,
             "stride": 4,
+            "has_rgb": has_rgb,
+        }
+        self._broadcast(pack_binary_frame(meta, pts.tobytes()), droppable=True)
+
+    def _on_visual_submap(self, msg: PointCloud2) -> None:
+        self._last_visual_submap_rx = time.monotonic()
+        if not self._ws_clients:
+            return
+        if not self._allow_rate("/cloud_visual_sub_map_before", 2.0):
+            return
+        if all(ws.heavy_in_flight for ws in list(self._ws_clients)):
+            return
+        pts, count, has_rgb = parse_pointcloud2_xyzi(msg, step=1, max_points=6000)
+        if count == 0:
+            return
+        meta = {
+            "type": "pointcloud",
+            "robot_id": self.robot_id,
+            "topic": "/cloud_visual_sub_map_before",
+            "frame_id": msg.header.frame_id or "odom",
+            "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+            "count": count,
+            "stride": 4,
+            "has_rgb": has_rgb,
         }
         self._broadcast(pack_binary_frame(meta, pts.tobytes()), droppable=True)
 
     def _on_prior_cloud(self, msg: PointCloud2) -> None:
         if not self._allow_rate("/Laser_map", 0.5):
             return
-        pts, count = parse_pointcloud2_xyzi(
+        pts, count, has_rgb = parse_pointcloud2_xyzi(
             msg, step=1, max_points=self.prior_map_max_points
         )
         if count == 0:
@@ -542,6 +602,7 @@ class Ros2WsBridgeNode(Node):
             "stamp": msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             "count": count,
             "stride": 4,
+            "has_rgb": has_rgb,
         }
         frame = pack_binary_frame(meta, pts.tobytes())
         with self._cache_lock:
@@ -691,11 +752,10 @@ class Ros2WsBridgeNode(Node):
         }
         self._broadcast(json.dumps(data, separators=(",", ":")))
 
-    def _on_debug_image(self, msg: Image) -> None:
-        self._last_debug_img_rx = time.monotonic()
+    def _send_jpeg_image(self, msg: Image, topic: str, max_hz: float = 2.5) -> None:
         if cv2 is None or not self._ws_clients:
             return
-        if not self._allow_rate("/vision/debug_image", 2.5):
+        if not self._allow_rate(topic, max_hz):
             return
         if all(ws.heavy_in_flight for ws in list(self._ws_clients)):
             return
@@ -723,7 +783,7 @@ class Ros2WsBridgeNode(Node):
             meta = {
                 "type": "image",
                 "robot_id": self.robot_id,
-                "topic": "/vision/debug_image",
+                "topic": topic,
                 "format": "jpeg",
                 "width": int(img.shape[1]),
                 "height": int(img.shape[0]),
@@ -731,6 +791,14 @@ class Ros2WsBridgeNode(Node):
             self._broadcast(pack_binary_frame(meta, buf.tobytes()), droppable=True)
         except Exception:
             return
+
+    def _on_debug_image(self, msg: Image) -> None:
+        self._last_debug_img_rx = time.monotonic()
+        self._send_jpeg_image(msg, "/vision/debug_image", max_hz=2.5)
+
+    def _on_livo_rgb_image(self, msg: Image) -> None:
+        self._last_livo_img_rx = time.monotonic()
+        self._send_jpeg_image(msg, "/rgb_img", max_hz=3.0)
 
     def _extract_tf_list(self, msg: TFMessage):
         items = []

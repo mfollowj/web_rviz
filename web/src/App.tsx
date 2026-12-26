@@ -96,8 +96,12 @@ export function App() {
   const [bridgeHz, setBridgeHz] = useState(6);
   const [bridgeStep, setBridgeStep] = useState(2);
   const [debugImgUrl, setDebugImgUrl] = useState<string | null>(null);
+  const [livoImgUrl, setLivoImgUrl] = useState<string | null>(null);
+  const [activePipTab, setActivePipTab] = useState<'livo' | 'vision'>('livo');
   const [flipDebugImg, setFlipDebugImg] = useState<boolean>(false);
   const debugImgUrlRef = useRef<string | null>(null);
+  const livoImgUrlRef = useRef<string | null>(null);
+  const autoRgbSwitchedRef = useRef<boolean>(false);
   // Throttled HUD ref so high-frequency odom/cloud/cursor packets never spam React re-renders
   const hudRef = useRef({
     liveCloudCount: 0,
@@ -164,6 +168,9 @@ export function App() {
       path: Boolean(raw.path),
       vision: Boolean(raw.vision),
       debug_image: Boolean(raw.debug_image),
+      livo_rgb_img: Boolean(raw.livo_rgb_img),
+      livo_visual_submap: Boolean(raw.livo_visual_submap),
+      rgb_cloud: Boolean(raw.rgb_cloud),
       mcu_bridge: Boolean(raw.mcu_bridge),
       nav2: Boolean(raw.nav2),
       relocalization: Boolean(raw.relocalization),
@@ -204,9 +211,18 @@ export function App() {
       if (pkt.topic === '/Laser_map') {
         hudRef.current.priorCloudCount = pkt.count;
         inferLegacyCap({ prior_map: true });
+      } else if (pkt.topic === '/cloud_visual_sub_map_before') {
+        inferLegacyCap({ livo_visual_submap: true });
       } else {
         hudRef.current.liveCloudCount = pkt.count;
-        inferLegacyCap({ lidar: true });
+        inferLegacyCap({ lidar: true, ...(pkt.hasRgb ? { rgb_cloud: true } : {}) });
+        if (pkt.hasRgb && !autoRgbSwitchedRef.current) {
+          autoRgbSwitchedRef.current = true;
+          setConfig((prev) => ({
+            ...prev,
+            liveCloud: { ...prev.liveCloud, colorMode: 'RGB8' },
+          }));
+        }
       }
       hudRef.current.dirty = true;
     },
@@ -390,7 +406,12 @@ export function App() {
     viewportRef.current?.clearAll();
     setConnectedRobotId('');
     bridgeReportsCapsRef.current = false;
+    autoRgbSwitchedRef.current = false;
     setCapabilities(EMPTY_CAPABILITIES);
+    setConfig((prev) => ({
+      ...prev,
+      liveCloud: { ...prev.liveCloud, colorMode: 'Intensity' },
+    }));
     setToolMode('interact');
 
     try {
@@ -413,6 +434,11 @@ export function App() {
         URL.revokeObjectURL(debugImgUrlRef.current);
         debugImgUrlRef.current = null;
         setDebugImgUrl(null);
+      }
+      if (livoImgUrlRef.current) {
+        URL.revokeObjectURL(livoImgUrlRef.current);
+        livoImgUrlRef.current = null;
+        setLivoImgUrl(null);
       }
 
       ws.onopen = () => {
@@ -460,6 +486,7 @@ export function App() {
               stamp: meta.stamp,
               count: meta.count,
               stride: meta.stride ?? 4,
+              hasRgb: Boolean(meta.has_rgb),
               data,
             });
           } else if (meta.type === 'map') {
@@ -474,12 +501,19 @@ export function App() {
               data,
             });
           } else if (meta.type === 'image') {
-            inferLegacyCap({ debug_image: true });
             const blob = new Blob([buf.slice(payloadOffset)], { type: 'image/jpeg' });
             const url = URL.createObjectURL(blob);
-            if (debugImgUrlRef.current) URL.revokeObjectURL(debugImgUrlRef.current);
-            debugImgUrlRef.current = url;
-            setDebugImgUrl(url);
+            if (meta.topic === '/rgb_img') {
+              inferLegacyCap({ livo_rgb_img: true });
+              if (livoImgUrlRef.current) URL.revokeObjectURL(livoImgUrlRef.current);
+              livoImgUrlRef.current = url;
+              setLivoImgUrl(url);
+            } else {
+              inferLegacyCap({ debug_image: true });
+              if (debugImgUrlRef.current) URL.revokeObjectURL(debugImgUrlRef.current);
+              debugImgUrlRef.current = url;
+              setDebugImgUrl(url);
+            }
           }
           return;
         }
@@ -789,6 +823,9 @@ function wrapToPi(rad: number): number {
   if (capabilities.mcu_bridge) activeCapLabels.push('MCU');
   if (capabilities.nav2) activeCapLabels.push('Nav2');
   if (capabilities.vision) activeCapLabels.push('Vision');
+  if (capabilities.livo_rgb_img || capabilities.livo_visual_submap || capabilities.rgb_cloud) {
+    activeCapLabels.push('LIVO-VIO');
+  }
   if (capabilities.grid_map) activeCapLabels.push('Map');
   if (capabilities.prior_map) activeCapLabels.push('PriorMap');
   if (capabilities.relocalization) activeCapLabels.push('Reloc');
@@ -1273,6 +1310,9 @@ function wrapToPi(rad: number): number {
                           })
                         }
                       >
+                        {(capabilities.rgb_cloud || config.liveCloud.colorMode === 'RGB8') && (
+                          <option value="RGB8">RGB8 (FAST-LIVO2)</option>
+                        )}
                         <option value="Intensity">Intensity</option>
                         <option value="AxisColorZ">AxisColor (Z)</option>
                         <option value="FlatColor">FlatColor</option>
@@ -1396,6 +1436,48 @@ function wrapToPi(rad: number): number {
                       setConfig({
                         ...config,
                         visionBlocks: { ...config.visionBlocks, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* FAST-LIVO2 VisualSubMap (/cloud_visual_sub_map_before) */}
+            {capabilities.livo_visual_submap && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: config.visualSubMap.color }} />
+                  <span className="tree-label">LIVO2 VisualSubMap</span>
+                  <span className="topic-tag">/cloud_visual_sub_map_before</span>
+                  <input
+                    type="checkbox"
+                    checked={config.visualSubMap.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        visualSubMap: { ...config.visualSubMap, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* FAST-LIVO2 VIO Image (/rgb_img) */}
+            {capabilities.livo_rgb_img && (
+              <div className="tree-section">
+                <div className="tree-row">
+                  <span className="swatch" style={{ background: '#4caf50' }} />
+                  <span className="tree-label">LIVO2 VisualImg</span>
+                  <span className="topic-tag">/rgb_img</span>
+                  <input
+                    type="checkbox"
+                    checked={config.livoRgbImage.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        livoRgbImage: { ...config.livoRgbImage, enabled: e.target.checked },
                       })
                     }
                   />
@@ -1545,29 +1627,67 @@ function wrapToPi(rad: number): number {
                   : `[${connectedRobotId || activeRobot.label}] 2D Pose Estimate (${config.fixedFrame})：按住左键拖拽设置初始位姿到 /initialpose (Esc 取消)`}
             </div>
           )}
-          {capabilities.debug_image && config.visionImage.enabled && debugImgUrl && (
-            <div className="rviz-pip-image">
-              <div
-                className="rviz-pip-header"
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <span>/vision/debug_image</span>
-                <button
-                  className="tele-nav-btn"
-                  style={{ height: 16, fontSize: 9, padding: '0 5px' }}
-                  onClick={() => setFlipDebugImg((v) => !v)}
-                  title="旋转相机画面 180°（仅影响显示）"
+          {(() => {
+            const showLivo = Boolean(capabilities.livo_rgb_img && config.livoRgbImage.enabled && livoImgUrl);
+            const showVision = Boolean(capabilities.debug_image && config.visionImage.enabled && debugImgUrl);
+            if (!showLivo && !showVision) return null;
+            const currentTab: 'livo' | 'vision' =
+              showLivo && showVision ? activePipTab : showLivo ? 'livo' : 'vision';
+            const currentUrl = currentTab === 'livo' ? livoImgUrl! : debugImgUrl!;
+            const currentTopic = currentTab === 'livo' ? '/rgb_img' : '/vision/debug_image';
+            return (
+              <div className="rviz-pip-image">
+                <div
+                  className="rviz-pip-header"
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}
                 >
-                  {flipDebugImg ? '已翻转180°' : '翻转180°'}
-                </button>
+                  {showLivo && showVision ? (
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        className="tele-nav-btn"
+                        style={{
+                          height: 16,
+                          fontSize: 9,
+                          padding: '0 5px',
+                          background: currentTab === 'livo' ? '#1b5e20' : '#2c2f36',
+                        }}
+                        onClick={() => setActivePipTab('livo')}
+                      >
+                        /rgb_img
+                      </button>
+                      <button
+                        className="tele-nav-btn"
+                        style={{
+                          height: 16,
+                          fontSize: 9,
+                          padding: '0 5px',
+                          background: currentTab === 'vision' ? '#0d47a1' : '#2c2f36',
+                        }}
+                        onClick={() => setActivePipTab('vision')}
+                      >
+                        /vision/debug_image
+                      </button>
+                    </div>
+                  ) : (
+                    <span>{currentTopic}</span>
+                  )}
+                  <button
+                    className="tele-nav-btn"
+                    style={{ height: 16, fontSize: 9, padding: '0 5px' }}
+                    onClick={() => setFlipDebugImg((v) => !v)}
+                    title="旋转相机画面 180°（仅影响显示）"
+                  >
+                    {flipDebugImg ? '已翻转180°' : '翻转180°'}
+                  </button>
+                </div>
+                <img
+                  src={currentUrl}
+                  alt={currentTopic}
+                  style={flipDebugImg ? { transform: 'rotate(180deg)' } : undefined}
+                />
               </div>
-              <img
-                src={debugImgUrl}
-                alt="vision debug"
-                style={flipDebugImg ? { transform: 'rotate(180deg)' } : undefined}
-              />
-            </div>
-          )}
+            );
+          })()}
         </main>
       </div>
 
