@@ -35,11 +35,7 @@
   - 车机 `base_link -> camera_color_optical_frame` 实测水平偏置为 `t_base_to_cam = (+0.1718 m 前, -0.2898 m 左为正)`；
   - 电控底盘内部**已经**对 `0x01(base_link/雷达) -> 底盘中心` 做了偏置补偿，实测两朝向停稳后车体系下 `tgt - cur` 恒定为 `t_base_to_chassis = (+0.060 m 前, -0.260 m 左为正)`；
   - 即 `/mcu_bridge/target_pose` 实际控制的是**底盘中心**，而非雷达原点 `base_link`。WebRViz 原先扣除了整段 `t_base_to_cam`，叠加电控内部补偿导致 26 cm / 6 cm 重复扣除。
-- **修复**：反算导航目标时改为只扣除「底盘中心 → 相机」净偏置：
-  $$t_{\text{chassis}\to\text{cam}} = t_{\text{base}\to\text{cam}}(\text{实时读取 } \texttt{/tf\_static}) - t_{\text{base}\to\text{chassis}}$$
-  目标反算公式（`odom`/`map` 系，+X 前 / +Y 左）：
-  $$\text{goal}_x = \text{cam\_target}_x - (dx\cos\psi - dy\sin\psi), \quad \text{goal}_y = \text{cam\_target}_y - (dx\sin\psi + dy\cos\psi)$$
-  并将 `t_base_to_chassis = [0.060, -0.260]` 做成前端界面可调参数，方便随电控参数微调。
+- **最终架构定型（去单车耦合）**：由于相机本就安装在底盘正前方，后续直接改为**选框导航默认以底盘中心正对物块平面**（直接下发 `block_center + dist * face_normal` 给 `0x02`），彻底移除电脑端 WebRViz 里的单车偏置配置；各车相机内参（D435i 固件自读）、相机↔雷达外参（各车 `camera_mount.yaml`）与雷达↔底盘偏置（各车电控固件）全部归属对应车端，实现多车零耦合共用同一套网页端。
 
 ### 5. 选框导航偏航角未平行物块平面 & 绕行时短暂丢失目标
 - **现象**：仅按“车到物块连线”定朝向时，车头未与物块正表面平行；车绕行到侧面/背面时相机短时间看不到物块即丢失目标框。

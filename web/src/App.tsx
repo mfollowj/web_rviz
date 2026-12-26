@@ -86,10 +86,6 @@ export function App() {
     '/mcu_bridge/target_pose'
   );
   const [blockDistCm, setBlockDistCm] = useState<number>(100);
-  const [alignCamera, setAlignCamera] = useState<boolean>(true);
-  // MCU-compensated offset from base_link (lidar) -> chassis center (+X forward, +Y left, meters)
-  const [chassisOffX, setChassisOffX] = useState<number>(0.06);
-  const [chassisOffY, setChassisOffY] = useState<number>(-0.26);
   const [frames, setFrames] = useState<string[]>(['odom', 'map', 'base_link']);
   const [bridgeHz, setBridgeHz] = useState(6);
   const [bridgeStep, setBridgeStep] = useState(2);
@@ -631,10 +627,11 @@ function wrapToPi(rad: number): number {
 }
 
   /**
-   * Compute approach pose strictly perpendicular to the nearest face of the block
+   * Compute chassis-center approach pose strictly perpendicular to the nearest face of the block
    * (robot front plane parallel to block face) at `blockDistCm` cm stand-off.
    * Uses `blockYawRad` (90° symmetric square faces) to pick the outward face normal closest
-   * to the current camera/robot side, then compensates for `base_link -> camera` TF offset.
+   * to the current robot side; lidar<->chassis offset is owned by each robot's MCU, and
+   * camera<->lidar calibration is owned by each robot's onboard TF.
    */
   const navigateToBlockCenter = (
     bx: number,
@@ -646,14 +643,8 @@ function wrapToPi(rad: number): number {
     const latestPose = hudRef.current.odomPose ?? stats.odomPose;
     const rx = latestPose?.x ?? 0;
     const ry = latestPose?.y ?? 0;
-    const curYaw = ((latestPose?.yawDeg ?? 0) * Math.PI) / 180;
-    const camOff = alignCamera ? viewportRef.current?.getCameraOffsetInBase() ?? null : null;
 
-    // Current camera world position (from base_link odom + full t_base_to_cam)
-    const refX = camOff ? rx + (camOff.x * Math.cos(curYaw) - camOff.y * Math.sin(curYaw)) : rx;
-    const refY = camOff ? ry + (camOff.x * Math.sin(curYaw) + camOff.y * Math.cos(curYaw)) : ry;
-
-    const approachAngle = Math.atan2(refY - by, refX - bx);
+    const approachAngle = Math.atan2(ry - by, rx - bx);
     let faceNormal = approachAngle;
     let alignNote = '连线';
 
@@ -671,23 +662,9 @@ function wrapToPi(rad: number): number {
       alignNote = `平行平面(${((faceNormal * 180) / Math.PI).toFixed(1)}°)`;
     }
 
-    const targetRefX = bx + Math.cos(faceNormal) * distM;
-    const targetRefY = by + Math.sin(faceNormal) * distM;
+    const gx = bx + Math.cos(faceNormal) * distM;
+    const gy = by + Math.sin(faceNormal) * distM;
     const yaw = wrapToPi(faceNormal + Math.PI);
-
-    let gx = targetRefX;
-    let gy = targetRefY;
-    let offsetNote = '';
-    if (camOff) {
-      // MCU already compensates t_base_to_chassis; only subtract net t_chassis_to_cam = t_base_to_cam - t_base_to_chassis
-      const netDx = camOff.x - chassisOffX;
-      const netDy = camOff.y - chassisOffY;
-      const c = Math.cos(yaw);
-      const s = Math.sin(yaw);
-      gx -= netDx * c - netDy * s;
-      gy -= netDx * s + netDy * c;
-      offsetNote = ` [净相机偏置 dx=${netDx.toFixed(3)}, dy=${netDy.toFixed(3)}]`;
-    }
 
     if (stats.mockMode && mockRef.current) {
       mockRef.current.setGoal(gx, gy, yaw);
@@ -697,7 +674,7 @@ function wrapToPi(rad: number): number {
     }
     setStats((s) => ({
       ...s,
-      lastAck: `一键导航 [${label}] ${alignNote} ${(distM * 100).toFixed(0)}cm${offsetNote} -> (${gx.toFixed(2)}, ${gy.toFixed(2)}), yaw=${((yaw * 180) / Math.PI).toFixed(1)}°`,
+      lastAck: `一键导航 [${label}] ${alignNote} ${(distM * 100).toFixed(0)}cm -> (${gx.toFixed(2)}, ${gy.toFixed(2)}), yaw=${((yaw * 180) / Math.PI).toFixed(1)}°`,
     }));
     setToolMode('interact');
   };
@@ -933,24 +910,6 @@ function wrapToPi(rad: number): number {
                       max={8}
                       value={bridgeStep}
                       onChange={(e) => pushBridgeConfig(bridgeHz, Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="prop-row" title="电控已补偿的 base_link -> 底盘中心 X 偏置（+X 朝前，单位 m）">
-                    <span>Chassis Off X (m)</span>
-                    <input
-                      type="number"
-                      step={0.005}
-                      value={chassisOffX}
-                      onChange={(e) => setChassisOffX(Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="prop-row" title="电控已补偿的 base_link -> 底盘中心 Y 偏置（+Y 朝左，单位 m）">
-                    <span>Chassis Off Y (m)</span>
-                    <input
-                      type="number"
-                      step={0.005}
-                      value={chassisOffY}
-                      onChange={(e) => setChassisOffY(Number(e.target.value))}
                     />
                   </div>
                 </div>
@@ -1361,15 +1320,6 @@ function wrapToPi(rad: number): number {
                   <span className="tele-title" style={{ marginBottom: 0 }}>
                     Vision 4D Blocks ({stats.visionBlocks.length})
                   </span>
-                  <label className="tele-dist-label" title="开启后自动扣除 base_link->camera 外参偏移，让相机正对物块">
-                    <input
-                      type="checkbox"
-                      style={{ width: 'auto' }}
-                      checked={alignCamera}
-                      onChange={(e) => setAlignCamera(e.target.checked)}
-                    />
-                    <span>对相机</span>
-                  </label>
                   <label className="tele-dist-label" title="导航停在物块几何中心前方的距离（厘米）">
                     <span>距</span>
                     <input
